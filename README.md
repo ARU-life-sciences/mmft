@@ -24,18 +24,24 @@ cargo install --path .
 ## Speed
 
 600 Mb fish genome (`fMasArm1`, 123 sequences, 80-column lines), page-cached,
-mean of 5 runs, compared with mmft 0.3.2 and seqkit 2.10:
+on an 8-thread share of a shared farm node, compared with mmft 0.3.2, seqkit
+2.10 and samtools 1.21:
 
-| task | mmft 0.4 | mmft 0.3.2 | seqkit |
+| task | mmft 0.4 | mmft 0.3.2 | seqkit / samtools |
 |---|---:|---:|---:|
-| lengths, plain FASTA | 0.21 s | 0.96 s | 0.72 s (`fx2tab -nl`) |
-| assembly stats, plain FASTA | 0.25 s | 4.2 s | 4.1 s (`stats -a`) |
-| GC per record | 0.26 s | 4.1 s | |
-| reverse complement | 0.51 s | 1.56 s | 2.45 s (`seq -rp`) |
+| lengths, plain FASTA | 0.03 s | 0.96 s | 0.72 s (`seqkit fx2tab -nl`) |
+| assembly stats, plain FASTA | 0.04 s | 4.2 s | 4.1 s (`seqkit stats -a`) |
+| GC per record | 0.04 s | 4.1 s | |
+| assembly stats, BGZF `.fa.gz` | 0.14 s | no gzip | 8.9 s (`seqkit stats -a -j 4`) |
+| build `.fai`, plain FASTA | 0.05 s | | 1.5 s (`samtools faidx`) |
+| build `.fai` + `.gzi`, BGZF | 0.17 s | | 2.5 s (`samtools faidx`) |
+| 8,720 regions from BGZF | 0.43 s | | 0.66 s (`samtools faidx -r`) |
+| reverse complement | 0.18 s | 1.56 s | 2.45 s (`seqkit seq -rp`) |
+| six-frame translation | 0.74 s | | |
+| motif count, both strands | 0.17 s | | |
 | regex on headers | 0.14 s | 0.94 s | |
-| stats, BGZF `.fa.gz`, 4 threads | 0.25 s | no gzip | 8.9 s (`stats -a -j 4`) |
-| decompress BGZF, 1 / 8 threads | 0.81 / 0.15 s | | `zcat`: 4.3 s |
-| build `.fai` + `.gzi` for BGZF | 0.29 s | | `samtools faidx`: 2.5 s |
+| sort by length | 0.19 s | | |
+| remove duplicate sequences | 0.36 s | | |
 
 On a 14 Gb genome stored as a 4.5 GB BGZF release on Lustre (`dmAdoAnnu1`),
 `mmft -j 8 stats` takes 4.9 s using 118 MB of memory. With its index,
@@ -43,14 +49,23 @@ On a 14 Gb genome stored as a 4.5 GB BGZF release on Lustre (`dmAdoAnnu1`),
 
 Where the speed comes from:
 
-- The parser finds records with SIMD `memchr` and hands out slices of its
-  buffer rather than copying records. Uncompressed files are memory-mapped,
-  and pages already read are released, so memory stays small.
-- Base counting (GC, N, soft-masking, line breaks) uses byte-lane loops that
-  compile to AVX2 where the CPU has it. Reverse complement is a hand-written
-  AVX2 shuffle.
-- BGZF blocks are inflated on a pool of threads and reassembled in order.
+- Every command that reads whole files uses every thread. Reports (`len`,
+  `stats`, `gc`, `comp`, `gaps`, `faidx`) cut the input into chunks at
+  arbitrary bytes, summarise each chunk on its own, and stitch the
+  summaries into records; for BGZF this happens in the threads that inflate
+  the blocks. Sequence transforms (`seq`, `reverse`, `translate`, `locate`)
+  cut records into 1 MiB pieces, so even one chromosome is spread over
+  every core, and are written in order.
+- The parser finds records with SIMD and hands out slices of its buffer
+  (or of the memory-mapped file) rather than copying them. Pages already
+  read are released, so memory stays small.
+- Sequence is handled in 64 KiB pieces that stay in cache from reading to
+  writing. Newline stripping, base counting, reverse complement, motif
+  matching and line finding are AVX2 kernels.
 - Output bypasses Rust's line-buffered stdout.
+
+Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
+`pigz -dc`: a 600 Mb genome takes about 2 s.
 
 ## Commands
 
@@ -89,8 +104,8 @@ Where the speed comes from:
 
 Options shared by every command:
 
-- `-j N` sets the number of threads for BGZF. By default it is
-  `$LSB_DJOB_NUMPROC` inside an LSF job, else up to 4.
+- `-j N` sets the number of threads. By default it is
+  `$LSB_DJOB_NUMPROC` inside an LSF job, else up to 8.
 - `-o FILE` writes there instead of stdout; a name ending `.gz` or `.bgz`
   gives BGZF.
 - `--no-index` ignores `.fai`/`.gzi` files.
@@ -152,6 +167,8 @@ breaking changes are:
 Fixed along the way:
 
 - `min` could panic on empty sequences.
+- A lone `\r` inside a sequence was left out of lengths but kept in the
+  sequence written out; every `\r` is now treated as a line break.
 - `split` named `.fasta` inputs wrongly.
 - `trans` lost frame labels on records without descriptions.
 - Errors on stdin were silently treated as end of input.

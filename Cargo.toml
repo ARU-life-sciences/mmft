@@ -20,6 +20,7 @@ libdeflater = "1.25"
 memchr = "2.7"
 memmap2 = "0.9"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 

@@ -12,7 +12,7 @@ pub fn default_threads() -> usize {
         return n.max(1);
     }
     std::thread::available_parallelism()
-        .map(|n| n.get().min(4))
+        .map(|n| n.get().min(8))
         .unwrap_or(1)
 }
 

@@ -9,7 +9,7 @@ use crate::util::{natural_cmp, parse_size, Rng};
 use anyhow::{bail, Result};
 use clap::{ArgGroup, Args};
 use std::collections::HashSet;
-use std::hash::{DefaultHasher, Hasher};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
@@ -239,22 +239,46 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
 }
 
 pub fn sort(ctx: &Ctx, a: &SortArgs) -> Result<()> {
-    // all records in one arena: (head start, head len, seq start, seq len, bases)
-    let mut data: Vec<u8> = Vec::new();
-    let mut recs: Vec<(usize, usize, usize, usize, u64)> = Vec::new();
+    // records as positions: in the file's mapping when it is memory-mapped
+    // (nothing copied), else in an arena. (store, head, seq, bases)
+    let mut stores: Vec<Store> = Vec::new();
+    let mut recs: Vec<(usize, Range<usize>, Range<usize>, u64)> = Vec::new();
     ctx.each_input(&a.input.files, |_, _, r| {
-        while let Some(rec) = r.next()? {
-            let h = data.len();
-            data.extend_from_slice(rec.head);
-            let s = data.len();
-            data.extend_from_slice(rec.seq);
-            recs.push((h, rec.head.len(), s, rec.seq.len(), rec.seq_len() as u64));
+        let k = stores.len();
+        match r.share_map() {
+            Some(m) => {
+                while let Some(sp) = r.next_span()? {
+                    let n = r.record(&sp).seq_len() as u64;
+                    recs.push((k, sp.head, sp.seq, n));
+                }
+                stores.push(Store::Map(m));
+            }
+            None => {
+                let mut data = Vec::new();
+                while let Some(rec) = r.next()? {
+                    let h = data.len()..data.len() + rec.head.len();
+                    data.extend_from_slice(rec.head);
+                    let s = data.len()..data.len() + rec.seq.len();
+                    data.extend_from_slice(rec.seq);
+                    recs.push((k, h, s, rec.seq_len() as u64));
+                }
+                stores.push(Store::Arena(data));
+            }
         }
         Ok(())
     })?;
+    let bytes = |k: usize| -> &[u8] {
+        match &stores[k] {
+            Store::Map(m) => m,
+            Store::Arena(v) => v,
+        }
+    };
     if a.name {
         recs.sort_by(|x, y| {
-            let o = natural_cmp(id_of(&data[x.0..x.0 + x.1]), id_of(&data[y.0..y.0 + y.1]));
+            let o = natural_cmp(
+                id_of(&bytes(x.0)[x.1.clone()]),
+                id_of(&bytes(y.0)[y.1.clone()]),
+            );
             if a.reverse {
                 o.reverse()
             } else {
@@ -262,25 +286,39 @@ pub fn sort(ctx: &Ctx, a: &SortArgs) -> Result<()> {
             }
         });
     } else if a.reverse {
-        recs.sort_by_key(|x| x.4);
+        recs.sort_by_key(|x| x.3);
     } else {
-        recs.sort_by_key(|x| std::cmp::Reverse(x.4));
+        recs.sort_by_key(|x| std::cmp::Reverse(x.3));
     }
     let mut out = ctx.out()?;
     let w = Width::new(&a.wrap, 80);
-    for (h, hl, s, sl, _) in recs {
-        write_owned(&mut out, &data[h..h + hl], &data[s..s + sl], &w)?;
+    for (k, h, s, _) in recs {
+        let d = bytes(k);
+        write_owned(&mut out, &d[h], &d[s], &w)?;
     }
     Ok(out.finish()?)
 }
 
-fn seq_hash(s: &[u8]) -> u128 {
-    let mut a = DefaultHasher::new();
-    a.write(s);
-    let mut b = DefaultHasher::new();
-    b.write_u8(0x5a);
-    b.write(s);
-    ((a.finish() as u128) << 64) | b.finish() as u128
+enum Store {
+    Map(std::sync::Arc<memmap2::Mmap>),
+    Arena(Vec<u8>),
+}
+
+/// 128-bit XXH3 of a sequence, case-insensitive and ignoring line breaks
+/// (fed in cache-sized pieces), optionally of its reverse complement.
+fn seq_hash(raw: &[u8], rc: bool, buf: &mut Vec<u8>) -> u128 {
+    let mut h = xxhash_rust::xxh3::Xxh3::new();
+    let f = |p: &mut Vec<u8>| -> Result<(), std::convert::Infallible> {
+        p.make_ascii_uppercase();
+        h.update(p);
+        Ok(())
+    };
+    let _ = if rc {
+        seq::revcomp_pieces(raw, buf, f)
+    } else {
+        seq::clean_pieces(raw, buf, f)
+    };
+    h.digest128()
 }
 
 pub fn dedup(ctx: &Ctx, a: &DedupArgs) -> Result<()> {
@@ -295,12 +333,9 @@ pub fn dedup(ctx: &Ctx, a: &DedupArgs) -> Result<()> {
             let new = if a.name {
                 names.insert(rec.id().to_vec())
             } else {
-                rec.clean_seq(&mut buf);
-                buf.make_ascii_uppercase();
-                let mut h = seq_hash(&buf);
+                let mut h = seq_hash(rec.seq, false, &mut buf);
                 if a.both_strands {
-                    seq::revcomp(&mut buf);
-                    h = h.min(seq_hash(&buf));
+                    h = h.min(seq_hash(rec.seq, true, &mut buf));
                 }
                 hashes.insert(h)
             };

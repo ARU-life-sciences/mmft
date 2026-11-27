@@ -2,6 +2,7 @@
 
 pub mod extract;
 pub mod motif;
+pub mod pieces;
 pub mod records;
 pub mod reorder;
 pub mod report;
@@ -27,6 +28,18 @@ impl Ctx {
 
     pub fn reader(&self, path: Option<&Path>) -> Result<Reader> {
         input::open_reader(path, self.threads)
+    }
+
+    /// Runs `f` once per input path (`None` = stdin) with its label.
+    pub fn each_path<F>(&self, files: &[PathBuf], mut f: F) -> Result<()>
+    where
+        F: FnMut(&str, Option<&Path>) -> Result<()>,
+    {
+        let inputs = Inputs::new(files)?;
+        for (label, path) in inputs.list() {
+            f(&label, path.as_deref()).with_context(|| format!("reading {label}"))?;
+        }
+        Ok(())
     }
 
     /// Runs `f` once per input with its label (path, or `-` for stdin).

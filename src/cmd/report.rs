@@ -2,13 +2,13 @@
 
 use super::{Ctx, Files};
 use crate::io::fai;
-use crate::io::fasta::{id_of, Reader};
+use crate::io::fasta::id_of;
 use crate::io::input::Inputs;
 use crate::io::output::Out;
-use crate::seq::{self, Comp};
+use crate::io::scan::{self, Want};
+use crate::seq::Comp;
 use anyhow::Result;
 use clap::Args;
-use memchr::memchr2;
 use std::io::Write;
 use std::path::Path;
 
@@ -84,12 +84,9 @@ where
             }
         }
     }
-    let mut r = ctx.reader(path)?;
-    let mut head = Vec::new();
-    while let Some(n) = r.next_len(&mut head)? {
-        f(id_of(&head), &head, n)?;
-    }
-    Ok(())
+    scan::records(path, ctx.threads, Want::default(), |r| {
+        f(id_of(r.head), r.head, r.len)
+    })
 }
 
 fn label(out: &mut Out, show: bool, label: &str) -> std::io::Result<()> {
@@ -131,13 +128,12 @@ pub fn names(ctx: &Ctx, a: &NamesArgs) -> Result<()> {
             })?;
             continue;
         }
-        let mut r = ctx.reader(path.as_deref())?;
-        let mut head = Vec::new();
-        while r.next_streaming(&mut head, |_| Ok(()))? {
+        scan::records(path.as_deref(), ctx.threads, Want::default(), |r| {
             label(&mut out, show, &lab)?;
-            out.put(&head)?;
+            out.put(r.head)?;
             out.byte(b'\n')?;
-        }
+            Ok(())
+        })?;
     }
     Ok(out.finish()?)
 }
@@ -202,114 +198,21 @@ pub fn nx(desc: &[u64], total: u64, x: u64) -> (u64, u64) {
     (0, 0)
 }
 
-/// Finds runs of N (gaps) in a streamed sequence; tracks contig lengths
-/// (sequence between gaps of at least `min` Ns).
-pub struct GapScan {
-    min: u64,
-    pos: u64,
-    in_gap: bool,
-    gap_start: u64,
-    contig: u64,
-    pub gaps: u64,
-    pub list: Option<Vec<(u64, u64)>>,
-}
-
-impl GapScan {
-    pub fn new(min: u64, keep_list: bool) -> Self {
-        GapScan {
-            min: min.max(1),
-            pos: 0,
-            in_gap: false,
-            gap_start: 0,
-            contig: 0,
-            gaps: 0,
-            list: keep_list.then(Vec::new),
+/// Splits a record of `len` bases at its N runs of at least `min` (gaps):
+/// pushes the non-empty contig lengths, returns the number of gaps.
+pub fn contigs_of(len: u64, runs: &[(u64, u64)], min: u64, contigs: &mut Vec<u64>) -> u64 {
+    let (mut gaps, mut from) = (0, 0);
+    for &(s, e) in runs.iter().filter(|(s, e)| e - s >= min.max(1)) {
+        if s > from {
+            contigs.push(s - from);
         }
+        from = e;
+        gaps += 1;
     }
-
-    #[inline]
-    pub fn feed(&mut self, s: &[u8], contigs: &mut Vec<u64>) {
-        let mut i = 0;
-        while i < s.len() {
-            if !self.in_gap {
-                match memchr2(b'N', b'n', &s[i..]) {
-                    None => {
-                        let b = (s.len() - i - seq::count_newlines(&s[i..])) as u64;
-                        self.pos += b;
-                        self.contig += b;
-                        return;
-                    }
-                    Some(k) => {
-                        let b = (k - seq::count_newlines(&s[i..i + k])) as u64;
-                        self.pos += b;
-                        self.contig += b;
-                        i += k;
-                        self.in_gap = true;
-                        self.gap_start = self.pos;
-                    }
-                }
-            } else {
-                let mut nn = 0u64;
-                while i < s.len() {
-                    let x = s[i];
-                    if x | 0x20 == b'n' {
-                        nn += 1;
-                    } else if x != b'\n' && x != b'\r' {
-                        break;
-                    }
-                    i += 1;
-                }
-                self.pos += nn;
-                if i < s.len() {
-                    self.end_gap(contigs);
-                }
-            }
-        }
+    if len > from {
+        contigs.push(len - from);
     }
-
-    /// Like `feed`, given the block's composition (lets N-free blocks skip
-    /// the scan).
-    #[inline]
-    pub fn feed_counted(&mut self, s: &[u8], c: &Comp, contigs: &mut Vec<u64>) {
-        if c.n == 0 && !self.in_gap {
-            let b = s.len() as u64 - c.nl;
-            self.pos += b;
-            self.contig += b;
-        } else {
-            self.feed(s, contigs);
-        }
-    }
-
-    fn end_gap(&mut self, contigs: &mut Vec<u64>) {
-        self.in_gap = false;
-        let glen = self.pos - self.gap_start;
-        if glen >= self.min {
-            if self.contig > 0 {
-                contigs.push(self.contig);
-            }
-            self.contig = 0;
-            self.gaps += 1;
-            if let Some(l) = &mut self.list {
-                l.push((self.gap_start, self.pos));
-            }
-        } else {
-            self.contig += glen;
-        }
-    }
-
-    /// Ends the current record; returns its length in bases.
-    pub fn finish(&mut self, contigs: &mut Vec<u64>) -> u64 {
-        if self.in_gap {
-            self.end_gap(contigs);
-        }
-        if self.contig > 0 {
-            contigs.push(self.contig);
-        }
-        let len = self.pos;
-        self.pos = 0;
-        self.contig = 0;
-        len
-    }
+    gaps
 }
 
 #[derive(Default)]
@@ -335,30 +238,22 @@ fn pct(x: u64, of: u64) -> f64 {
     }
 }
 
-fn compute_stats(r: &mut Reader, gap_min: u64) -> Result<Stats> {
+fn compute_stats(ctx: &Ctx, path: Option<&Path>, gap_min: u64) -> Result<Stats> {
     let mut lens = Vec::new();
     let mut contigs = Vec::new();
     let mut comp = Comp::default();
     let mut gaps = 0u64;
-    let mut head = Vec::new();
-    let mut scan = GapScan::new(gap_min, false);
-    loop {
-        let more = r.next_streaming(&mut head, |c| {
-            // composition per 64 KiB block; blocks without Ns skip the gap scan
-            for b in c.chunks(1 << 16) {
-                let mut bc = Comp::default();
-                seq::composition(b, &mut bc);
-                comp.add(&bc);
-                scan.feed_counted(b, &bc, &mut contigs);
-            }
-            Ok(())
-        })?;
-        if !more {
-            break;
-        }
-        lens.push(scan.finish(&mut contigs));
-    }
-    gaps += scan.gaps;
+    let want = Want {
+        comp: true,
+        runs: true,
+        lines: false,
+    };
+    scan::records(path, ctx.threads, want, |r| {
+        lens.push(r.len);
+        comp.add(r.comp);
+        gaps += contigs_of(r.len, r.runs, gap_min, &mut contigs);
+        Ok(())
+    })?;
     let total: u64 = lens.iter().sum();
     lens.sort_unstable_by(|a, b| b.cmp(a));
     contigs.sort_unstable_by(|a, b| b.cmp(a));
@@ -432,8 +327,8 @@ pub fn stats(ctx: &Ctx, a: &StatsArgs) -> Result<()> {
         out.put(STATS_COLS.join("\t").as_bytes())?;
         out.byte(b'\n')?;
     }
-    ctx.each_input(&a.input.files, |lab, _, r| {
-        let s = compute_stats(r, a.gap)?;
+    ctx.each_path(&a.input.files, |lab, path| {
+        let s = compute_stats(ctx, path, a.gap)?;
         let row = stats_row(lab, &s);
         if a.transpose {
             rows.push(row);
@@ -456,21 +351,20 @@ pub fn stats(ctx: &Ctx, a: &StatsArgs) -> Result<()> {
     Ok(out.finish()?)
 }
 
+const COMP: Want = Want {
+    comp: true,
+    runs: false,
+    lines: false,
+};
+
 pub fn gc(ctx: &Ctx, a: &PerRecordArgs) -> Result<()> {
     let show = a.with_filename || a.input.files.len() > 1;
     let mut out = ctx.out()?;
-    let mut head = Vec::new();
-    ctx.each_input(&a.input.files, |lab, _, r| {
-        loop {
-            let mut c = Comp::default();
-            if !r.next_streaming(&mut head, |s| {
-                seq::composition(s, &mut c);
-                Ok(())
-            })? {
-                break;
-            }
+    ctx.each_path(&a.input.files, |lab, path| {
+        scan::records(path, ctx.threads, COMP, |r| {
+            let c = r.comp;
             label(&mut out, show, lab)?;
-            out.put(id_of(&head))?;
+            out.put(id_of(r.head))?;
             out.byte(b'\t')?;
             if c.acgt() == 0 {
                 out.put(b"NA")?;
@@ -478,8 +372,8 @@ pub fn gc(ctx: &Ctx, a: &PerRecordArgs) -> Result<()> {
                 out.float(c.gc() as f64 / c.acgt() as f64, 4)?;
             }
             out.byte(b'\n')?;
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     Ok(out.finish()?)
 }
@@ -491,21 +385,11 @@ pub fn comp(ctx: &Ctx, a: &PerRecordArgs) -> Result<()> {
         out.put(b"file\t")?;
     }
     out.put(b"id\tlength\tA\tC\tG\tT\tN\tother\tgc_pct\tmasked_pct\n")?;
-    let mut head = Vec::new();
-    ctx.each_input(&a.input.files, |lab, _, r| {
-        loop {
-            let mut c = Comp::default();
-            let mut bytes = 0u64;
-            if !r.next_streaming(&mut head, |s| {
-                bytes += s.len() as u64;
-                seq::composition(s, &mut c);
-                Ok(())
-            })? {
-                break;
-            }
-            let len = bytes - c.nl;
+    ctx.each_path(&a.input.files, |lab, path| {
+        scan::records(path, ctx.threads, COMP, |r| {
+            let (c, len) = (r.comp, r.len);
             label(&mut out, show, lab)?;
-            out.put(id_of(&head))?;
+            out.put(id_of(r.head))?;
             for v in [len, c.a, c.c, c.g, c.t, c.n, len - c.acgt() - c.n] {
                 out.byte(b'\t')?;
                 out.num(v)?;
@@ -515,29 +399,24 @@ pub fn comp(ctx: &Ctx, a: &PerRecordArgs) -> Result<()> {
             out.byte(b'\t')?;
             out.float(pct(c.lower, len), 2)?;
             out.byte(b'\n')?;
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     Ok(out.finish()?)
 }
 
 pub fn gaps(ctx: &Ctx, a: &GapsArgs) -> Result<()> {
     let mut out = ctx.out()?;
-    let mut head = Vec::new();
-    let mut sink = Vec::new();
-    ctx.each_input(&a.input.files, |_, _, r| {
-        let mut scan = GapScan::new(a.min_len, true);
-        loop {
-            if !r.next_streaming(&mut head, |s| {
-                scan.feed(s, &mut sink);
-                Ok(())
-            })? {
-                break;
-            }
-            scan.finish(&mut sink);
-            sink.clear();
-            let id = id_of(&head);
-            for (s, e) in scan.list.as_mut().unwrap().drain(..) {
+    let want = Want {
+        comp: false,
+        runs: true,
+        lines: false,
+    };
+    let min = a.min_len.max(1);
+    ctx.each_path(&a.input.files, |_, path| {
+        scan::records(path, ctx.threads, want, |r| {
+            let id = id_of(r.head);
+            for &(s, e) in r.runs.iter().filter(|(s, e)| e - s >= min) {
                 out.put(id)?;
                 out.byte(b'\t')?;
                 out.num(s)?;
@@ -547,8 +426,8 @@ pub fn gaps(ctx: &Ctx, a: &GapsArgs) -> Result<()> {
                 out.num(e - s)?;
                 out.byte(b'\n')?;
             }
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
     Ok(out.finish()?)
 }
@@ -557,28 +436,20 @@ pub fn gaps(ctx: &Ctx, a: &GapsArgs) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn scan(chunks: &[&[u8]], min: u64) -> (Vec<u64>, Vec<(u64, u64)>, u64) {
-        let mut g = GapScan::new(min, true);
-        let mut c = vec![];
-        for ch in chunks {
-            g.feed(ch, &mut c);
-        }
-        let len = g.finish(&mut c);
-        (c, g.list.unwrap(), len)
-    }
-
     #[test]
-    fn gaps_across_lines_and_chunks() {
-        let (c, l, n) = scan(&[b"ACGTNN\nNNAC", b"GTnn\n", b"nA"], 1);
-        assert_eq!(n, 16);
+    fn contigs_split_at_long_gaps() {
+        let mut c = vec![];
+        // ACGTNN NNACGTnn nA: runs (4,8) and (12,15) in 16 bases
+        let runs = [(4, 8), (12, 15)];
+        assert_eq!(contigs_of(16, &runs, 1, &mut c), 2);
         assert_eq!(c, vec![4, 4, 1]);
-        assert_eq!(l, vec![(4, 8), (12, 15)]);
+        c.clear();
         // short gaps below the minimum stay inside the contig
-        let (c, l, _) = scan(&[b"ACGTNN\nNNAC", b"GTnn\n", b"nA"], 4);
+        assert_eq!(contigs_of(16, &runs, 4, &mut c), 1);
         assert_eq!(c, vec![4, 8]);
-        assert_eq!(l, vec![(4, 8)]);
-        let (c, l, n) = scan(&[b"NNNACGNNN"], 1);
-        assert_eq!((c, l, n), (vec![3], vec![(0, 3), (6, 9)], 9));
+        c.clear();
+        assert_eq!(contigs_of(9, &[(0, 3), (6, 9)], 1, &mut c), 2);
+        assert_eq!(c, vec![3]);
     }
 
     #[test]

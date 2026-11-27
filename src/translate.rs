@@ -159,9 +159,25 @@ const fn make_code() -> [u8; 256] {
 
 static CODE: [u8; 256] = make_code();
 
+/// CODE pre-shifted into codon-index position (first and second base).
+const fn shifted(shift: u32) -> [u16; 256] {
+    let c = make_code();
+    let mut t = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (c[i] as u16) << shift;
+        i += 1;
+    }
+    t
+}
+static CODE0: [u16; 256] = shifted(10);
+static CODE1: [u16; 256] = shifted(5);
+
+const LUT: usize = 32 * 32 * 32;
+
 /// A codon lookup table for one genetic code.
 pub struct Code {
-    lut: Vec<u8>,
+    lut: Box<[u8; LUT]>,
 }
 
 impl Code {
@@ -173,7 +189,7 @@ impl Code {
                 ids.join(", ")
             );
         };
-        let mut lut = vec![b'X'; 32 * 32 * 32];
+        let mut lut = Box::new([b'X'; LUT]);
         for c1 in 0..32usize {
             for c2 in 0..32usize {
                 for c3 in 0..32usize {
@@ -218,16 +234,23 @@ impl Code {
         Ok(Code { lut })
     }
 
-    /// Translates whole codons of `seq` (a trailing partial codon is dropped).
+    /// Appends the translation of whole codons of `seq` to `out` (a
+    /// trailing partial codon is dropped).
     #[inline]
     pub fn translate(&self, seq: &[u8], out: &mut Vec<u8>) {
-        out.reserve(seq.len() / 3);
-        for c in seq.chunks_exact(3) {
-            let idx = ((CODE[c[0] as usize] as usize) << 10)
-                | ((CODE[c[1] as usize] as usize) << 5)
-                | CODE[c[2] as usize] as usize;
-            out.push(self.lut[idx]);
+        let n = seq.len() / 3;
+        out.reserve(n);
+        let base = out.len();
+        let lut: &[u8; LUT] = &self.lut;
+        for (d, c) in out.spare_capacity_mut()[..n]
+            .iter_mut()
+            .zip(seq.chunks_exact(3))
+        {
+            let idx = CODE0[c[0] as usize] | CODE1[c[1] as usize] | CODE[c[2] as usize] as u16;
+            d.write(lut[idx as usize & (LUT - 1)]);
         }
+        // Safety: the first n spare bytes were just written
+        unsafe { out.set_len(base + n) };
     }
 }
 

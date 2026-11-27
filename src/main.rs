@@ -42,7 +42,7 @@ struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
 
-    /// Threads for BGZF (de)compression [default: $LSB_DJOB_NUMPROC, else min(4, cores)]
+    /// Threads for scanning, transforming and BGZF [default: $LSB_DJOB_NUMPROC, else min(8, cores)]
     #[arg(short = 'j', long, global = true, value_name = "N")]
     threads: Option<usize>,
 

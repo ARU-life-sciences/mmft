@@ -296,6 +296,91 @@ impl Read for ParReader {
 }
 
 /// Lists every block of a BGZF file as (compressed offset, uncompressed
+/// Inflates a BGZF stream on `threads` workers and runs `work` on each
+/// decompressed job (~2 MiB, whole blocks) right after inflating it, while
+/// it is still in cache; `consume` then gets each job's data and result in
+/// stream order. This is how scans of `.fa.gz` use every core, not just
+/// for decompression.
+pub fn par_map<O, W, C>(
+    inner: Box<dyn Read + Send>,
+    threads: usize,
+    work: W,
+    mut consume: C,
+) -> anyhow::Result<()>
+where
+    O: Send,
+    W: Fn(&[u8]) -> O + Sync,
+    C: FnMut(&[u8], O) -> anyhow::Result<()>,
+{
+    let mut r = BufReader::with_capacity(1 << 20, inner);
+    let mut last_empty = false;
+    let mut eof = false;
+    let pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    let produce = move || -> anyhow::Result<Option<Job>> {
+        if eof {
+            return Ok(None);
+        }
+        let mut data = Vec::with_capacity(BLOCKS_PER_JOB * 24 * 1024);
+        let mut blocks = Vec::with_capacity(BLOCKS_PER_JOB);
+        while blocks.len() < BLOCKS_PER_JOB {
+            match read_block(&mut r, &mut data)? {
+                Some((b, _)) => {
+                    last_empty = b.isize == 0;
+                    if b.isize > 0 {
+                        blocks.push(b);
+                    }
+                }
+                None => {
+                    if !last_empty {
+                        eprintln!(
+                            "mmft: warning: BGZF input has no end-of-file marker; it may be truncated"
+                        );
+                    }
+                    eof = true;
+                    break;
+                }
+            }
+        }
+        Ok((!blocks.is_empty()).then_some(Job {
+            seq: 0,
+            data,
+            blocks,
+        }))
+    };
+    let pool_ref = &pool;
+    crate::par::ordered(
+        threads,
+        produce,
+        Decompressor::new,
+        |d, job: Job| -> io::Result<(Vec<u8>, usize, O)> {
+            let total: usize = job.blocks.iter().map(|b| b.isize as usize).sum();
+            let mut out = pool_ref.lock().unwrap().pop().unwrap_or_default();
+            if out.len() < total {
+                out.resize(total, 0);
+            }
+            let mut o = 0;
+            for b in &job.blocks {
+                let n = b.isize as usize;
+                inflate_block(
+                    d,
+                    &job.data[b.start..b.start + b.clen],
+                    &mut out[o..o + n],
+                    b.crc,
+                )?;
+                o += n;
+            }
+            let res = work(&out[..total]);
+            Ok((out, total, res))
+        },
+        |res| {
+            let (out, total, o) = res?;
+            consume(&out[..total], o)?;
+            pool_ref.lock().unwrap().push(out);
+            Ok(())
+        },
+    )
+}
+
 /// offset), for writing a `.gzi`. Only headers are parsed; nothing is inflated.
 pub fn scan_blocks(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
@@ -356,7 +441,7 @@ pub fn read_gzi(path: &Path) -> io::Result<Vec<(u64, u64)>> {
 /// most recently inflated block, so sorted or nearby queries stay cheap.
 pub struct RandomReader {
     file: BufReader<File>,
-    gzi: Vec<(u64, u64)>,
+    gzi: Arc<Vec<(u64, u64)>>,
     d: Decompressor,
     cdata: Vec<u8>,
     /// (block's compressed offset, its uncompressed offset, block size, data)
@@ -364,7 +449,7 @@ pub struct RandomReader {
 }
 
 impl RandomReader {
-    pub fn open(path: &Path, gzi: Vec<(u64, u64)>) -> io::Result<Self> {
+    pub fn open(path: &Path, gzi: Arc<Vec<(u64, u64)>>) -> io::Result<Self> {
         Ok(RandomReader {
             file: BufReader::with_capacity(1 << 16, File::open(path)?),
             gzi,

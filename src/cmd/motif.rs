@@ -1,11 +1,11 @@
 //! Sequence scanning: locate, telomere, skew.
 
+use super::pieces::{self, Plan};
 use super::{Ctx, Files};
 use crate::io::output::Out;
 use crate::seq::{self, Comp};
 use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
-use memchr::memmem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Strand {
@@ -77,128 +77,184 @@ pub struct SkewArgs {
     pub window: usize,
 }
 
-enum Matcher {
-    Exact(Box<memmem::Finder<'static>>),
-    Iupac(regex::bytes::Regex),
-}
-
-impl Matcher {
-    fn new(p: &[u8]) -> Result<Matcher> {
-        if p.iter().all(|b| matches!(b, b'A' | b'C' | b'G' | b'T')) {
-            return Ok(Matcher::Exact(Box::new(
-                memmem::Finder::new(p).into_owned(),
-            )));
-        }
-        let mut re = String::from("(?-u)");
-        for &b in p {
-            let class = match b {
-                b'A' | b'C' | b'G' | b'T' => (b as char).to_string(),
-                b'U' => "T".into(),
-                b'R' => "[AG]".into(),
-                b'Y' => "[CT]".into(),
-                b'S' => "[CG]".into(),
-                b'W' => "[AT]".into(),
-                b'K' => "[GT]".into(),
-                b'M' => "[AC]".into(),
-                b'B' => "[CGT]".into(),
-                b'D' => "[AGT]".into(),
-                b'H' => "[ACT]".into(),
-                b'V' => "[ACG]".into(),
-                b'N' => "[ACGTN]".into(),
+/// A pattern as one IUPAC class set per position, matching the base
+/// classes of `seq::strip_classify` (A=1 C=2 G=4 T=8 N=16).
+fn classes(p: &[u8]) -> Result<Vec<u8>> {
+    p.iter()
+        .map(|&b| {
+            Ok(match b {
+                b'A' => 1,
+                b'C' => 2,
+                b'G' => 4,
+                b'T' | b'U' => 8,
+                b'R' => 1 | 4,
+                b'Y' => 2 | 8,
+                b'S' => 2 | 4,
+                b'W' => 1 | 8,
+                b'K' => 4 | 8,
+                b'M' => 1 | 2,
+                b'B' => 2 | 4 | 8,
+                b'D' => 1 | 4 | 8,
+                b'H' => 1 | 2 | 8,
+                b'V' => 1 | 2 | 4,
+                b'N' => 1 | 2 | 4 | 8 | 16,
                 _ => bail!("pattern has a non-IUPAC character {:?}", b as char),
-            };
-            re.push_str(&class);
-        }
-        Ok(Matcher::Iupac(regex::bytes::Regex::new(&re)?))
-    }
-
-    /// Calls `f` with the start of every (overlapping) hit.
-    fn each<F: FnMut(usize)>(&self, s: &[u8], mut f: F) {
-        let mut pos = 0;
-        match self {
-            Matcher::Exact(m) => {
-                while let Some(i) = m.find(&s[pos..]) {
-                    f(pos + i);
-                    pos += i + 1;
-                }
-            }
-            Matcher::Iupac(re) => {
-                while pos <= s.len() {
-                    let Some(m) = re.find_at(s, pos) else { break };
-                    f(m.start());
-                    pos = m.start() + 1;
-                }
-            }
-        }
-    }
+            })
+        })
+        .collect()
 }
 
 struct Pattern {
     name: String,
     len: usize,
-    plus: Option<Matcher>,
-    minus: Option<Matcher>,
 }
 
 pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
     let mut pats = Vec::new();
+    // every strand of every pattern is one class pattern for the scanner
+    let mut scan_pats: Vec<Vec<u8>> = Vec::new();
+    let mut owner: Vec<(usize, u8)> = Vec::new();
     for p in a.patterns.iter().filter(|p| !p.is_empty()) {
         let up = p.trim().to_ascii_uppercase().into_bytes();
         let rc = seq::revcomp_of(&up);
         let pal = rc == up;
         let plus = a.strand != Strand::Minus;
         let minus = a.strand != Strand::Plus && !(pal && plus);
+        let pi = pats.len();
+        if plus {
+            scan_pats.push(classes(&up)?);
+            owner.push((pi, b'+'));
+        }
+        if minus {
+            scan_pats.push(classes(&rc)?);
+            owner.push((pi, b'-'));
+        }
         pats.push(Pattern {
             name: p.trim().to_string(),
             len: up.len(),
-            plus: plus.then(|| Matcher::new(&up)).transpose()?,
-            minus: minus.then(|| Matcher::new(&rc)).transpose()?,
         });
     }
     if pats.is_empty() {
         bail!("no patterns given");
     }
+    let longest = scan_pats.iter().map(|p| p.len()).max().unwrap_or(0);
+    let lens: Vec<usize> = scan_pats.iter().map(|p| p.len()).collect();
     let mut out = ctx.out()?;
-    let mut s = Vec::new();
-    let mut hits: Vec<(usize, u8)> = Vec::new();
+    let np = pats.len();
+    // per record: hits (or counts) per pattern, and bases so far
+    let mut hits: Vec<Vec<(i64, u8)>> = vec![Vec::new(); np];
+    let mut counts = vec![0usize; np];
+    let mut offset = 0i64;
+    let plan = Plan {
+        before: longest.saturating_sub(1),
+        ..Plan::default()
+    };
     ctx.each_input(&a.input.files, |_, _, r| {
-        while let Some(rec) = r.next()? {
-            rec.clean_seq(&mut s);
-            s.make_ascii_uppercase();
-            let id = rec.id();
-            for p in &pats {
-                hits.clear();
-                if let Some(m) = &p.plus {
-                    m.each(&s, |i| hits.push((i, b'+')));
+        pieces::run(
+            r,
+            ctx.threads,
+            plan,
+            |rec| Some((rec.id().to_vec(), 0)),
+            Vec::new,
+            |s: &mut Vec<u8>, v| {
+                // classes of the piece after those of its context, a cache-
+                // sized block at a time, keeping the last `longest - 1` so
+                // hits across blocks are found; positions are relative to
+                // the piece's first base
+                let mut found: Vec<(usize, i64, u8)> = Vec::new();
+                let mut cnt = vec![0usize; np];
+                s.clear();
+                seq::strip_classify(v.before, s);
+                let mut base = -(s.len() as i64);
+                let mut bases = 0u64;
+                for w in v.raw.chunks(seq::PIECE) {
+                    let keep = longest.saturating_sub(1);
+                    if s.len() > keep {
+                        let drop = s.len() - keep;
+                        s.drain(..drop);
+                        base += drop as i64;
+                    }
+                    let carried = s.len();
+                    seq::strip_classify(w, s);
+                    let n = s.len();
+                    bases += (n - carried) as u64;
+                    if n == carried {
+                        continue;
+                    }
+                    s.resize(n + longest + 32, 0);
+                    seq::motif_scan(s, n, &scan_pats, |k, j, mut bits| {
+                        // hits wholly inside the carried bases were reported
+                        // with the previous block or piece
+                        let first = (carried + 1).saturating_sub(lens[k]);
+                        if j + 32 <= first {
+                            return;
+                        }
+                        if first > j {
+                            bits &= !((1u32 << (first - j)) - 1);
+                        }
+                        let (pi, st) = owner[k];
+                        if a.count {
+                            cnt[pi] += bits.count_ones() as usize;
+                            return;
+                        }
+                        while bits != 0 {
+                            found.push((
+                                pi,
+                                base + (j + bits.trailing_zeros() as usize) as i64,
+                                st,
+                            ));
+                            bits &= bits - 1;
+                        }
+                    });
+                    s.truncate(n);
                 }
-                if let Some(m) = &p.minus {
-                    m.each(&s, |i| hits.push((i, b'-')));
+                (bases, cnt, found)
+            },
+            |p, (bases, cnt, found)| {
+                if p.first() {
+                    offset = 0;
+                    hits.iter_mut().for_each(|h| h.clear());
+                    counts.fill(0);
                 }
-                if a.count {
-                    out.put(id)?;
-                    out.byte(b'\t')?;
-                    out.put(p.name.as_bytes())?;
-                    out.byte(b'\t')?;
-                    out.num(hits.len())?;
-                    out.byte(b'\n')?;
-                    continue;
+                for (pi, c) in cnt.into_iter().enumerate() {
+                    counts[pi] += c;
                 }
-                hits.sort_unstable();
-                for &(i, st) in &hits {
-                    out.put(id)?;
-                    out.byte(b'\t')?;
-                    out.num(i)?;
-                    out.byte(b'\t')?;
-                    out.num(i + p.len)?;
-                    out.byte(b'\t')?;
-                    out.put(p.name.as_bytes())?;
-                    out.put(b"\t.\t")?;
-                    out.byte(st)?;
-                    out.byte(b'\n')?;
+                for (pi, at, st) in found {
+                    hits[pi].push((offset + at, st));
                 }
-            }
-        }
-        Ok(())
+                offset += bases as i64;
+                if !p.last() {
+                    return Ok(());
+                }
+                let id = &p.meta.head;
+                for (pi, pat) in pats.iter().enumerate() {
+                    if a.count {
+                        out.put(id)?;
+                        out.byte(b'\t')?;
+                        out.put(pat.name.as_bytes())?;
+                        out.byte(b'\t')?;
+                        out.num(counts[pi])?;
+                        out.byte(b'\n')?;
+                        continue;
+                    }
+                    let h = &mut hits[pi];
+                    h.sort_unstable();
+                    for &(i, st) in h.iter() {
+                        out.put(id)?;
+                        out.byte(b'\t')?;
+                        out.num(i)?;
+                        out.byte(b'\t')?;
+                        out.num(i + pat.len as i64)?;
+                        out.byte(b'\t')?;
+                        out.put(pat.name.as_bytes())?;
+                        out.put(b"\t.\t")?;
+                        out.byte(st)?;
+                        out.byte(b'\n')?;
+                    }
+                }
+                Ok(())
+            },
+        )
     })?;
     Ok(out.finish()?)
 }
@@ -397,15 +453,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matcher_overlapping_and_iupac() {
-        let mut v = vec![];
-        Matcher::new(b"AA").unwrap().each(b"AAAA", |i| v.push(i));
-        assert_eq!(v, vec![0, 1, 2]);
-        v.clear();
-        Matcher::new(b"GNC")
-            .unwrap()
-            .each(b"GACGGCGTC", |i| v.push(i));
-        assert_eq!(v, vec![0, 3, 6]);
+    fn classes_overlapping_and_iupac() {
+        let hits = |pat: &[u8], s: &[u8]| {
+            let mut cls = Vec::new();
+            seq::strip_classify(s, &mut cls);
+            let n = cls.len();
+            cls.resize(n + 64, 0);
+            let mut v = vec![];
+            seq::motif_scan(&cls, n, &[classes(pat).unwrap()], |_, j, mut b| {
+                while b != 0 {
+                    v.push(j + b.trailing_zeros() as usize);
+                    b &= b - 1;
+                }
+            });
+            v
+        };
+        assert_eq!(hits(b"AA", b"AAaA"), vec![0, 1, 2]);
+        assert_eq!(hits(b"GNC", b"GACGGCGTC"), vec![0, 3, 6]);
+        // N in a pattern matches N in the sequence; U matches T
+        assert_eq!(hits(b"ANT", b"ANTA\nUT"), vec![0]);
+        assert_eq!(hits(b"UU", b"TTU"), vec![0]);
+        assert!(classes(b"AXG").is_err());
     }
 
     #[test]

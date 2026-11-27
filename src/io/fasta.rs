@@ -16,11 +16,16 @@ use crate::seq;
 use anyhow::{bail, Result};
 use memchr::memchr;
 use std::io::{self, Read};
+use std::ops::Range;
+use std::sync::Arc;
 
 const INIT_BUF: usize = 1 << 22;
 /// How often (bytes) mapped input is released, and the largest chunk the
 /// streaming API hands out from a mapped file.
 const RELEASE_EVERY: usize = 16 << 20;
+/// Largest chunk the streaming API hands out at once: small enough to still
+/// be in cache when the callback processes it after the `>` search.
+const STREAM_WINDOW: usize = 1 << 18;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -31,7 +36,7 @@ pub enum Format {
 enum Store {
     Owned(Vec<u8>),
     /// a memory-mapped plain file: records are slices of the mapping
-    Mapped(memmap2::Mmap),
+    Mapped(Arc<memmap2::Mmap>),
 }
 
 pub struct Reader {
@@ -50,12 +55,35 @@ pub struct Reader {
     /// the stream byte just before data()[0] (`\n` at the start), so a `>`
     /// can be checked to start a line even right after a refill
     prev: u8,
+    /// whether mapped pages behind the read position are released (off when
+    /// records are handed to other threads, which release them when done)
+    releasing: bool,
+    /// if non-zero, `next_span` also counts line breaks per window of this
+    /// many raw bytes from the start of the sequence, into `windows`
+    window: usize,
+    windows: Vec<usize>,
+    /// count line breaks while finding records (else `nl` is unknown)
+    counting: bool,
+}
+
+/// `Record::nl` when line breaks were not counted.
+const UNCOUNTED: usize = usize::MAX;
+
+/// Where a record lies in `Reader::data()`, valid until the next read.
+pub struct Span {
+    pub head: Range<usize>,
+    pub seq: Range<usize>,
+    /// line-break bytes in `seq`
+    pub nl: usize,
 }
 
 /// One record. `seq` is raw: it may contain `\n`/`\r` (multi-line FASTA).
 pub struct Record<'a> {
     pub head: &'a [u8],
     pub seq: &'a [u8],
+    /// line-break bytes (`\n`, `\r`) in `seq`, counted while reading
+    /// (unless the reader was told not to)
+    pub nl: usize,
 }
 
 impl<'a> Record<'a> {
@@ -74,7 +102,10 @@ impl<'a> Record<'a> {
     /// Number of sequence bases (raw length minus line breaks).
     #[inline]
     pub fn seq_len(&self) -> usize {
-        self.seq.len() - seq::count_newlines(self.seq)
+        if self.nl == UNCOUNTED {
+            return self.seq.len() - seq::count_newlines(self.seq);
+        }
+        self.seq.len() - self.nl
     }
 
     /// Writes the sequence without line breaks into `out` (cleared first).
@@ -122,6 +153,10 @@ impl Reader {
             seq_offset: 0,
             released: 0,
             prev: b'\n',
+            releasing: true,
+            window: 0,
+            windows: Vec::new(),
+            counting: true,
         }
     }
 
@@ -130,7 +165,7 @@ impl Reader {
         Reader {
             src: None,
             end: map.len(),
-            store: Store::Mapped(map),
+            store: Store::Mapped(Arc::new(map)),
             pos: 0,
             eof: true,
             base: 0,
@@ -138,6 +173,40 @@ impl Reader {
             seq_offset: 0,
             released: 0,
             prev: b'\n',
+            releasing: true,
+            window: 0,
+            windows: Vec::new(),
+            counting: true,
+        }
+    }
+
+    /// Records are only copied through: find them with a plain `>` search,
+    /// without counting line breaks (a little faster).
+    pub fn skip_counts(&mut self) {
+        self.counting = false;
+    }
+
+    /// From now on, `next_span` counts the line breaks of each `size`-byte
+    /// window of a FASTA record's raw sequence (in the same pass that finds
+    /// its end); `windows` gives them.
+    pub fn count_windows(&mut self, size: usize) {
+        self.window = size;
+    }
+
+    /// Line breaks per window of the last record (see `count_windows`).
+    pub fn windows(&self) -> &[usize] {
+        &self.windows
+    }
+
+    /// The mapping, for a memory-mapped file. Stops the reader releasing
+    /// pages: whoever reads records from the mapping later must do it.
+    pub fn share_map(&mut self) -> Option<Arc<memmap2::Mmap>> {
+        match &self.store {
+            Store::Mapped(m) => {
+                self.releasing = false;
+                Some(Arc::clone(m))
+            }
+            Store::Owned(_) => None,
         }
     }
 
@@ -147,7 +216,7 @@ impl Reader {
     #[inline]
     fn release(&mut self) {
         if let Store::Mapped(m) = &self.store {
-            if self.pos >= self.released + RELEASE_EVERY {
+            if self.releasing && self.pos >= self.released + RELEASE_EVERY {
                 #[cfg(unix)]
                 // Safety: the mapping is read-only and file-backed, so dropped
                 // pages are simply re-read from the file if touched again.
@@ -179,11 +248,22 @@ impl Reader {
         matches!(self.store, Store::Mapped(_))
     }
 
+    /// The buffer that `Span`s point into (a mapped file: all of it).
     #[inline(always)]
-    fn data(&self) -> &[u8] {
+    pub fn data(&self) -> &[u8] {
         match &self.store {
             Store::Owned(v) => v,
             Store::Mapped(m) => m,
+        }
+    }
+
+    /// The record at `sp`, from the last `next_span`.
+    pub fn record(&self, sp: &Span) -> Record<'_> {
+        let d = self.data();
+        Record {
+            head: &d[sp.head.clone()],
+            seq: &d[sp.seq.clone()],
+            nl: sp.nl,
         }
     }
 
@@ -301,6 +381,15 @@ impl Reader {
     /// it can't be `Iterator::next`.)
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<Record<'_>>> {
+        match self.next_span()? {
+            Some(sp) => Ok(Some(self.record(&sp))),
+            None => Ok(None),
+        }
+    }
+
+    /// Next record, as a position in `data()`. One fused pass finds the
+    /// end of the record and counts its line breaks.
+    pub fn next_span(&mut self) -> Result<Option<Span>> {
         let Some(fmt) = self.start_record()? else {
             return Ok(None);
         };
@@ -310,8 +399,35 @@ impl Reader {
         let (hend, _) = self.find_nl(1)?;
         let seq_start = (hend + 1).min(self.end - self.pos);
         let mut rel = seq_start;
+        if !self.counting && self.window == 0 {
+            let next = loop {
+                if let Some(i) = memchr(b'>', &self.data()[self.pos + rel..self.end]) {
+                    let k = rel + i;
+                    if self.line_start(self.pos + k) {
+                        break k;
+                    }
+                    rel = k + 1;
+                    continue;
+                }
+                rel = self.end - self.pos;
+                if !self.fill()? {
+                    break rel;
+                }
+            };
+            return Ok(Some(self.span_at(hend, seq_start, next, UNCOUNTED)));
+        }
+        let mut nl = 0;
+        self.windows.clear();
+        let (mut wnl, mut wend) = match self.window {
+            0 => (0, usize::MAX),
+            w => (0, seq_start + w),
+        };
         let next = loop {
-            if let Some(i) = memchr(b'>', &self.data()[self.pos + rel..self.end]) {
+            let lim = (self.end - self.pos).min(wend);
+            let (hit, n) = seq::find_gt_count_nl(&self.data()[self.pos + rel..self.pos + lim]);
+            nl += n;
+            wnl += n;
+            if let Some(i) = hit {
                 let k = rel + i;
                 if self.line_start(self.pos + k) {
                     break k;
@@ -319,21 +435,37 @@ impl Reader {
                 rel = k + 1;
                 continue;
             }
-            rel = self.end - self.pos;
+            rel = lim;
+            if lim == wend {
+                self.windows.push(wnl);
+                wnl = 0;
+                wend += self.window;
+                continue;
+            }
             if !self.fill()? {
                 break rel;
             }
         };
+        if self.window > 0 {
+            self.windows.push(wnl);
+        }
+        Ok(Some(self.span_at(hend, seq_start, next, nl)))
+    }
+
+    /// The FASTA record at `pos` (header ending at `hend`, sequence from
+    /// `seq_start` to `next`, relative to `pos`); moves past it.
+    fn span_at(&mut self, hend: usize, seq_start: usize, next: usize, nl: usize) -> Span {
         let p = self.pos;
         self.seq_offset = self.base + (p + seq_start) as u64;
         self.pos = p + next;
-        Ok(Some(Record {
-            head: trim_cr(&self.data()[p + 1..p + hend]),
-            seq: &self.data()[p + seq_start..p + next],
-        }))
+        Span {
+            head: p + 1..p + 1 + trim_cr(&self.data()[p + 1..p + hend]).len(),
+            seq: p + seq_start..p + next,
+            nl,
+        }
     }
 
-    fn next_fastq(&mut self) -> Result<Option<Record<'_>>> {
+    fn next_fastq(&mut self) -> Result<Option<Span>> {
         let truncated = |r: &Self| {
             let off = r.base + r.pos as u64;
             anyhow::anyhow!("truncated FASTQ record at byte {off}")
@@ -365,11 +497,21 @@ impl Reader {
             let off = self.base + p as u64;
             bail!("FASTQ record at byte {off}: sequence and quality lengths differ");
         }
+        let nl = s - h - 1 - seq.len();
+        if self.window > 0 {
+            let raw = &self.data()[p + h + 1..p + s];
+            let mut w: Vec<usize> = raw.chunks(self.window).map(seq::count_newlines).collect();
+            if w.is_empty() {
+                w.push(0);
+            }
+            self.windows = w;
+        }
         self.seq_offset = self.base + (p + h + 1) as u64;
         self.pos = (p + q + 1).min(self.end);
-        Ok(Some(Record {
-            head: trim_cr(&self.data()[p + 1..p + h]),
-            seq: &self.data()[p + h + 1..p + s],
+        Ok(Some(Span {
+            head: p + 1..p + 1 + trim_cr(&self.data()[p + 1..p + h]).len(),
+            seq: p + h + 1..p + s,
+            nl,
         }))
     }
 
@@ -384,6 +526,20 @@ impl Reader {
             None => Ok(false),
             Some(fmt) => self.stream_body(fmt, f),
         }
+    }
+
+    /// Starts the next record for streaming: copies its header into `head`;
+    /// then `stream_seq` hands out its sequence. None at EOF.
+    pub fn next_header(&mut self, head: &mut Vec<u8>) -> Result<Option<Format>> {
+        self.begin_streaming(head)
+    }
+
+    /// The sequence of the record started by `next_header`, as raw chunks.
+    pub fn stream_seq<F>(&mut self, fmt: Format, f: F) -> Result<bool>
+    where
+        F: FnMut(&[u8]) -> Result<()>,
+    {
+        self.stream_body(fmt, f)
     }
 
     /// Next record's header and sequence length, without touching the
@@ -471,12 +627,8 @@ impl Reader {
             Format::Fasta => {
                 let mut from = self.pos;
                 loop {
-                    // mapped files: hand out bounded chunks so pages can be released
-                    let lim = if self.is_mapped() {
-                        self.end.min(self.pos + RELEASE_EVERY)
-                    } else {
-                        self.end
-                    };
+                    // bounded chunks: cache-hot for `f`, and mapped pages can be released
+                    let lim = self.end.min(self.pos + STREAM_WINDOW);
                     if let Some(i) = memchr(b'>', &self.data()[from..lim]) {
                         let k = from + i;
                         if !self.line_start(k) {

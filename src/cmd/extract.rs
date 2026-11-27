@@ -1,9 +1,10 @@
 //! extract (subseq) and faidx.
 
+use super::pieces;
 use super::{Ctx, Width, Wrap};
 use crate::io::fai::{self, Indexed};
 use crate::io::input::{self, Compression};
-use crate::io::output::Out;
+use crate::par;
 use crate::seq;
 use crate::util::{parse_pos, parse_range};
 use anyhow::{bail, Context, Result};
@@ -245,22 +246,22 @@ fn clip(req: &Req, len: u64) -> Option<(u64, u64)> {
     Some((req.start, end.max(req.start)))
 }
 
-fn warn_range(req: &Req, len: u64) {
+/// Why `req` gives nothing from a sequence of `len` bases.
+fn range_warning(req: &Req, len: u64) -> String {
     if req.end == Some(req.start) {
-        eprintln!(
+        return format!(
             "mmft: warning: zero-length region at {}:{} (0-based) skipped",
             String::from_utf8_lossy(&req.name),
             req.start
         );
-        return;
     }
-    eprintln!(
+    format!(
         "mmft: warning: region {}:{}-{} is outside {} (length {len}); skipped",
         String::from_utf8_lossy(&req.name),
         req.start + 1,
         req.end.map(|e| e.to_string()).unwrap_or_default(),
         String::from_utf8_lossy(&req.name),
-    );
+    )
 }
 
 fn collect_requests(a: &ExtractArgs) -> Result<Vec<Req>> {
@@ -342,62 +343,90 @@ fn random_access_pays(ctx: &Ctx, ix: &Indexed, reqs: &[Req], range: Option<&Req>
             })
             .sum(),
     };
-    cost <= total / ctx.threads.max(1) as u64
+    // both ways run on every thread now: compare the bytes inflated
+    let _ = ctx;
+    cost <= total
 }
 
 fn run_indexed(
     ctx: &Ctx,
-    mut ix: Indexed,
+    ix: Indexed,
     reqs: Vec<Req>,
     range: Option<Req>,
     wrap: &Wrap,
 ) -> Result<()> {
-    let mut out = ctx.out()?;
-    let mut buf = Vec::new();
-    let mut missing = Vec::new();
     // with --range, records shorter than the range are skipped quietly
     let quiet = range.is_some();
-    let mut emit = |out: &mut Out, ix: &mut Indexed, i: usize, req: &Req| -> Result<()> {
-        let e = &ix.fai.entries[i];
-        let (len, lb, name) = (e.len, e.line_bases, e.name.clone());
-        let Some((s, t)) = clip(req, len) else {
-            if !quiet {
-                warn_range(req, len);
-            }
-            return Ok(());
-        };
-        buf.clear();
-        ix.fetch(i, s, t, &mut buf)?;
-        if req.rc {
-            seq::revcomp(&mut buf);
-        }
-        let width = wrap.width.unwrap_or(lb as usize);
-        out.fasta(&header(req, &name, s, t), &buf, width)?;
-        Ok(())
-    };
+    // the regions to cut, in order: (sequence, request)
+    let mut todo: Vec<(usize, Req)> = Vec::new();
+    let mut missing = Vec::new();
     if let Some(rq) = range {
-        for i in 0..ix.fai.entries.len() {
-            emit(&mut out, &mut ix, i, &rq)?;
-        }
+        todo.extend((0..ix.fai.entries.len()).map(|i| (i, rq.clone())));
     } else {
-        for req in &reqs {
+        for req in reqs {
             let whole = req.whole.as_deref().and_then(|w| ix.fai.get(w));
             if whole.is_some() && ix.fai.get(&req.name).is_some() {
-                return Err(ambiguous(req));
+                return Err(ambiguous(&req));
             }
             if let Some(i) = whole {
                 let mut r = req.clone();
                 r.start = 0;
                 r.end = None;
                 r.has_range = false;
-                emit(&mut out, &mut ix, i, &r)?;
+                todo.push((i, r));
             } else if let Some(i) = ix.fai.get(&req.name) {
-                emit(&mut out, &mut ix, i, req)?;
+                todo.push((i, req));
             } else {
                 missing.push(String::from_utf8_lossy(&req.name).into_owned());
             }
         }
     }
+    // fetched and formatted in batches on every thread, written in order
+    let mut out = ctx.out()?;
+    let entries = &ix.fai.entries;
+    let mut next = 0usize;
+    par::ordered(
+        ctx.threads,
+        || -> Result<Option<std::ops::Range<usize>>> {
+            let from = next;
+            let mut bases = 0u64;
+            while next < todo.len() && next - from < 1024 && bases < 1 << 22 {
+                let (i, q) = &todo[next];
+                bases += clip(q, entries[*i].len).map_or(0, |(s, t)| t - s) + 256;
+                next += 1;
+            }
+            Ok((next > from).then_some(from..next))
+        },
+        || ix.fetcher(),
+        |f, batch| -> Result<(Vec<u8>, Vec<String>)> {
+            let f = f.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            let (mut text, mut warnings, mut buf) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, req) in &todo[batch] {
+                let e = &entries[*i];
+                let Some((s, t)) = clip(req, e.len) else {
+                    if !quiet {
+                        warnings.push(range_warning(req, e.len));
+                    }
+                    continue;
+                };
+                buf.clear();
+                f.fetch(e, s, t, &mut buf)?;
+                if req.rc {
+                    seq::revcomp(&mut buf);
+                }
+                let width = wrap.width.unwrap_or(e.line_bases as usize);
+                pieces::fasta_into(&mut text, &header(req, &e.name, s, t), &buf, width);
+            }
+            Ok((text, warnings))
+        },
+        |r| {
+            let (text, warnings) = r?;
+            for w in warnings {
+                eprintln!("{w}");
+            }
+            Ok(out.put(&text)?)
+        },
+    )?;
     out.finish()?;
     report_missing(&missing)
 }
@@ -491,7 +520,7 @@ fn run_stream(
             done[i] = true;
             n_done += 1;
             match clip(&q, len) {
-                None => warn_range(&q, len),
+                None => eprintln!("{}", range_warning(&q, len)),
                 Some((s, t)) => {
                     let mut p = buf[s as usize..t as usize].to_vec();
                     if q.rc {

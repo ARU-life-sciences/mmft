@@ -3,3 +3,4 @@ pub mod fai;
 pub mod fasta;
 pub mod input;
 pub mod output;
+pub mod scan;

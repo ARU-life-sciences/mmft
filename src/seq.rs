@@ -174,6 +174,9 @@ fn find_gt_count_nl_scalar(s: &[u8]) -> (Option<usize>, usize) {
     }
 }
 
+/// 128 bytes at a time: `>` is tested for once per block (four compares
+/// ORed), and line breaks are counted in byte lanes (compare results
+/// subtracted, -1 per hit), summed every 63 blocks so no lane overflows.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_gt_count_nl_avx2(s: &[u8]) -> (Option<usize>, usize) {
@@ -181,64 +184,401 @@ unsafe fn find_gt_count_nl_avx2(s: &[u8]) -> (Option<usize>, usize) {
     let gt = _mm256_set1_epi8(b'>' as i8);
     let nl = _mm256_set1_epi8(b'\n' as i8);
     let cr = _mm256_set1_epi8(b'\r' as i8);
+    let zero = _mm256_setzero_si256();
     let p = s.as_ptr();
+    let breaks = |v: __m256i| _mm256_or_si256(_mm256_cmpeq_epi8(v, nl), _mm256_cmpeq_epi8(v, cr));
+    let lanes_sum = |acc: __m256i| -> usize {
+        let t = _mm256_sad_epu8(acc, zero);
+        (_mm256_extract_epi64::<0>(t)
+            + _mm256_extract_epi64::<1>(t)
+            + _mm256_extract_epi64::<2>(t)
+            + _mm256_extract_epi64::<3>(t)) as usize
+    };
     let mut i = 0usize;
     let mut n = 0usize;
-    while i + 64 <= s.len() {
-        let a = _mm256_loadu_si256(p.add(i) as *const __m256i);
-        let b = _mm256_loadu_si256(p.add(i + 32) as *const __m256i);
-        let ga = _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, gt)) as u32 as u64;
-        let gb = _mm256_movemask_epi8(_mm256_cmpeq_epi8(b, gt)) as u32 as u64;
-        let la = _mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_cmpeq_epi8(a, nl),
-            _mm256_cmpeq_epi8(a, cr),
-        )) as u32 as u64;
-        let lb = _mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_cmpeq_epi8(b, nl),
-            _mm256_cmpeq_epi8(b, cr),
-        )) as u32 as u64;
-        let g = ga | (gb << 32);
-        let l = la | (lb << 32);
-        if g != 0 {
-            let k = g.trailing_zeros() as usize;
-            n += (l & ((1u64 << k) - 1)).count_ones() as usize;
-            return (Some(i + k), n);
+    let mut acc = zero;
+    let mut rounds = 0;
+    while i + 128 <= s.len() {
+        let v0 = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        let v1 = _mm256_loadu_si256(p.add(i + 32) as *const __m256i);
+        let v2 = _mm256_loadu_si256(p.add(i + 64) as *const __m256i);
+        let v3 = _mm256_loadu_si256(p.add(i + 96) as *const __m256i);
+        let g = _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8(v0, gt), _mm256_cmpeq_epi8(v1, gt)),
+            _mm256_or_si256(_mm256_cmpeq_epi8(v2, gt), _mm256_cmpeq_epi8(v3, gt)),
+        );
+        if _mm256_testz_si256(g, g) == 0 {
+            break; // the block holds a '>': finish it exactly below
         }
-        n += l.count_ones() as usize;
-        i += 64;
+        acc = _mm256_sub_epi8(acc, breaks(v0));
+        acc = _mm256_sub_epi8(acc, breaks(v1));
+        acc = _mm256_sub_epi8(acc, breaks(v2));
+        acc = _mm256_sub_epi8(acc, breaks(v3));
+        rounds += 1;
+        if rounds == 63 {
+            n += lanes_sum(acc);
+            acc = zero;
+            rounds = 0;
+        }
+        i += 128;
     }
+    n += lanes_sum(acc);
     let (hit, m) = find_gt_count_nl_scalar(&s[i..]);
     (hit.map(|h| h + i), n + m)
 }
 
-/// Appends `src` to `out` with `\n` and `\r` removed.
+/// Calls `f(p, cr)` for every `\n` in `s`, with its position and the
+/// number of `\r` bytes before it; returns the total number of `\r`.
+#[inline]
+pub fn line_ends<F: FnMut(usize, usize)>(s: &[u8], f: F) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // Safety: AVX2 support was just checked.
+            return unsafe { line_ends_avx2(s, f) };
+        }
+    }
+    line_ends_scalar(s, 0, 0, f)
+}
+
+fn line_ends_scalar<F: FnMut(usize, usize)>(
+    s: &[u8],
+    from: usize,
+    mut cr: usize,
+    mut f: F,
+) -> usize {
+    for (p, &x) in s.iter().enumerate().skip(from) {
+        if x == b'\n' {
+            f(p, cr);
+        } else if x == b'\r' {
+            cr += 1;
+        }
+    }
+    cr
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn line_ends_avx2<F: FnMut(usize, usize)>(s: &[u8], mut f: F) -> usize {
+    use std::arch::x86_64::*;
+    let nl = _mm256_set1_epi8(b'\n' as i8);
+    let crv = _mm256_set1_epi8(b'\r' as i8);
+    let p = s.as_ptr();
+    let mask = |v: __m256i, c: __m256i| _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, c)) as u32 as u64;
+    let (mut i, mut cr) = (0usize, 0usize);
+    while i + 64 <= s.len() {
+        let a = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        let b = _mm256_loadu_si256(p.add(i + 32) as *const __m256i);
+        let mut nlm = mask(a, nl) | (mask(b, nl) << 32);
+        let crm = mask(a, crv) | (mask(b, crv) << 32);
+        while nlm != 0 {
+            let k = nlm.trailing_zeros();
+            f(
+                i + k as usize,
+                cr + (crm & ((1u64 << k) - 1)).count_ones() as usize,
+            );
+            nlm &= nlm - 1;
+        }
+        cr += crm.count_ones() as usize;
+        i += 64;
+    }
+    line_ends_scalar(s, i, cr, f)
+}
+
+/// Appends `src` to `out` with every `\n` and `\r` removed (the bytes
+/// `count_newlines` counts, so lengths always agree).
 #[inline]
 pub fn strip_newlines(src: &[u8], out: &mut Vec<u8>) {
+    strip_into::<false>(src, out)
+}
+
+/// Like `strip_newlines`, but each base is replaced by its class bit for
+/// motif matching: A=1 C=2 G=4 T=8 N=16 (either case), anything else 0.
+#[inline]
+pub fn strip_classify(src: &[u8], out: &mut Vec<u8>) {
+    strip_into::<true>(src, out)
+}
+
+#[inline]
+fn strip_into<const CLASSIFY: bool>(src: &[u8], out: &mut Vec<u8>) {
     out.reserve(src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            let len = out.len();
+            // Safety: AVX2 was just checked; `out` has room for src.len()
+            // more bytes and the kernel writes at most that many.
+            unsafe {
+                let n = strip_avx2::<CLASSIFY>(src, out.as_mut_ptr().add(len));
+                out.set_len(len + n);
+            }
+            return;
+        }
+    }
+    let start = out.len();
+    strip_scalar(src, out);
+    if CLASSIFY {
+        for b in &mut out[start..] {
+            *b = CLASS[*b as usize];
+        }
+    }
+}
+
+fn strip_scalar(src: &[u8], out: &mut Vec<u8>) {
     let mut s = src;
-    while let Some(i) = memchr(b'\n', s) {
-        let piece = &s[..i];
-        out.extend_from_slice(piece.strip_suffix(b"\r").unwrap_or(piece));
+    while let Some(i) = memchr::memchr2(b'\n', b'\r', s) {
+        out.extend_from_slice(&s[..i]);
         s = &s[i + 1..];
     }
-    out.extend_from_slice(s.strip_suffix(b"\r").unwrap_or(s));
+    out.extend_from_slice(s);
+}
+
+/// Raw bytes per piece in `clean_pieces`/`revcomp_pieces`: small enough
+/// that a piece stays in L2 cache while it is transformed and written.
+pub const PIECE: usize = 1 << 16;
+
+/// Calls `f` with the clean (newline-free) sequence of `raw` in order, one
+/// cache-sized piece at a time (in `buf`, which `f` may modify).
+#[inline]
+pub fn clean_pieces<E, F>(raw: &[u8], buf: &mut Vec<u8>, mut f: F) -> Result<(), E>
+where
+    F: FnMut(&mut Vec<u8>) -> Result<(), E>,
+{
+    for w in raw.chunks(PIECE) {
+        buf.clear();
+        strip_newlines(w, buf);
+        if !buf.is_empty() {
+            f(buf)?;
+        }
+    }
+    Ok(())
+}
+
+/// Like `clean_pieces`, for the reverse complement: pieces come from the
+/// end of `raw`, each already reverse-complemented.
+#[inline]
+pub fn revcomp_pieces<E, F>(raw: &[u8], buf: &mut Vec<u8>, mut f: F) -> Result<(), E>
+where
+    F: FnMut(&mut Vec<u8>) -> Result<(), E>,
+{
+    for w in raw.rchunks(PIECE) {
+        buf.clear();
+        strip_newlines(w, buf);
+        if !buf.is_empty() {
+            revcomp(buf);
+            f(buf)?;
+        }
+    }
+    Ok(())
 }
 
 /// Calls `f` with each run of `src` between line breaks (skipping empties).
 #[inline]
 pub fn for_each_piece<F: FnMut(&[u8])>(src: &[u8], mut f: F) {
-    let mut s = src;
-    while let Some(i) = memchr(b'\n', s) {
-        let piece = &s[..i];
-        let piece = piece.strip_suffix(b"\r").unwrap_or(piece);
+    for piece in src.split(|&b| b == b'\n' || b == b'\r') {
         if !piece.is_empty() {
             f(piece);
         }
-        s = &s[i + 1..];
     }
-    let s = s.strip_suffix(b"\r").unwrap_or(s);
-    if !s.is_empty() {
-        f(s);
+}
+
+const fn make_class() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let pairs: [(u8, u8); 5] = [(b'A', 1), (b'C', 2), (b'G', 4), (b'T', 8), (b'N', 16)];
+    let mut k = 0;
+    while k < pairs.len() {
+        t[pairs[k].0 as usize] = pairs[k].1;
+        t[(pairs[k].0 + 32) as usize] = pairs[k].1;
+        k += 1;
+    }
+    t
+}
+
+/// Base -> class bit for motif matching (see `strip_classify`).
+pub static CLASS: [u8; 256] = make_class();
+
+/// Copies `src` to `dst` without line breaks (classifying bases if asked),
+/// 32 bytes at a time: a block without breaks is one store; otherwise each
+/// piece between breaks is one (overlapping) store. Returns the bytes
+/// written. `dst` must have room for `src.len()` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn strip_avx2<const CLASSIFY: bool>(src: &[u8], dst: *mut u8) -> usize {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let p = src.as_ptr();
+    let nl = _mm256_set1_epi8(b'\n' as i8);
+    let cr = _mm256_set1_epi8(b'\r' as i8);
+    // classes by low nibble, valid only where the (upper-cased) byte is the
+    // letter expected for that nibble: A=0x41 C=0x43 T=0x54 G=0x47 N=0x4e
+    let mut cls_t = [0u8; 32];
+    let mut exp_t = [0xffu8; 32];
+    for (l, c) in [(b'A', 1u8), (b'C', 2), (b'G', 4), (b'T', 8), (b'N', 16)] {
+        let lo = (l & 0x0f) as usize;
+        cls_t[lo] = c;
+        cls_t[lo + 16] = c;
+        exp_t[lo] = l;
+        exp_t[lo + 16] = l;
+    }
+    let cls_v = _mm256_loadu_si256(cls_t.as_ptr() as *const __m256i);
+    let exp_v = _mm256_loadu_si256(exp_t.as_ptr() as *const __m256i);
+    let up = _mm256_set1_epi8(0xdfu8 as i8);
+    let m0f = _mm256_set1_epi8(0x0f);
+    let map = |v: __m256i| -> __m256i {
+        if CLASSIFY {
+            let x = _mm256_and_si256(v, up);
+            let lo = _mm256_and_si256(x, m0f);
+            let ok = _mm256_cmpeq_epi8(x, _mm256_shuffle_epi8(exp_v, lo));
+            _mm256_and_si256(_mm256_shuffle_epi8(cls_v, lo), ok)
+        } else {
+            v
+        }
+    };
+    let (mut i, mut o) = (0usize, 0usize);
+    // o <= i, and i + 64 <= n: every 32-byte load and store stays in bounds
+    while i + 64 <= n {
+        let v = _mm256_loadu_si256(p.add(i) as *const __m256i);
+        let mut m = _mm256_movemask_epi8(_mm256_or_si256(
+            _mm256_cmpeq_epi8(v, nl),
+            _mm256_cmpeq_epi8(v, cr),
+        )) as u32;
+        if m == 0 {
+            _mm256_storeu_si256(dst.add(o) as *mut __m256i, map(v));
+            o += 32;
+            i += 32;
+            continue;
+        }
+        let mut start = 0usize;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            let piece = _mm256_loadu_si256(p.add(i + start) as *const __m256i);
+            _mm256_storeu_si256(dst.add(o) as *mut __m256i, map(piece));
+            o += k - start;
+            start = k + 1;
+            m &= m - 1;
+        }
+        let piece = _mm256_loadu_si256(p.add(i + start) as *const __m256i);
+        _mm256_storeu_si256(dst.add(o) as *mut __m256i, map(piece));
+        o += 32 - start;
+        i += 32;
+    }
+    while i < n {
+        let b = *p.add(i);
+        if b != b'\n' && b != b'\r' {
+            *dst.add(o) = if CLASSIFY { CLASS[b as usize] } else { b };
+            o += 1;
+        }
+        i += 1;
+    }
+    o
+}
+
+/// Motif search over a classified sequence (`strip_classify`). `cls` must
+/// hold `n` classes followed by at least 32 + the longest pattern zero
+/// bytes. Each pattern is a class set per position. For every block of 32
+/// start positions, calls `f(pattern index, block start, hit bits)` when a
+/// pattern matches somewhere in the block (bit k = a hit at start + k).
+pub fn motif_scan<F: FnMut(usize, usize, u32)>(cls: &[u8], n: usize, pats: &[Vec<u8>], mut f: F) {
+    let longest = pats.iter().map(|p| p.len()).max().unwrap_or(0);
+    assert!(cls.len() >= n + longest + 32);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // Safety: AVX2 checked; the padding was asserted above.
+            unsafe { motif_scan_avx2(cls, n, pats, &mut f) };
+            return;
+        }
+    }
+    motif_scan_scalar(cls, n, pats, &mut f)
+}
+
+fn motif_scan_scalar<F: FnMut(usize, usize, u32)>(
+    cls: &[u8],
+    n: usize,
+    pats: &[Vec<u8>],
+    f: &mut F,
+) {
+    let mut j = 0;
+    while j < n {
+        for (k, p) in pats.iter().enumerate() {
+            let mut bits = 0u32;
+            for b in 0..32.min(n - j) {
+                let at = j + b;
+                if !p.is_empty()
+                    && at + p.len() <= n
+                    && p.iter().enumerate().all(|(i, &c)| cls[at + i] & c != 0)
+                {
+                    bits |= 1 << b;
+                }
+            }
+            if bits != 0 {
+                f(k, j, bits);
+            }
+        }
+        j += 32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn motif_scan_avx2<F: FnMut(usize, usize, u32)>(
+    cls: &[u8],
+    n: usize,
+    pats: &[Vec<u8>],
+    f: &mut F,
+) {
+    use std::arch::x86_64::*;
+    let p = cls.as_ptr();
+    let zero = _mm256_setzero_si256();
+    // per pattern: class broadcasts, and the last valid start
+    let vecs: Vec<(Vec<__m256i>, usize)> = pats
+        .iter()
+        .filter(|pat| !pat.is_empty() && pat.len() <= n)
+        .map(|pat| {
+            let v = pat.iter().map(|&c| _mm256_set1_epi8(c as i8)).collect();
+            (v, n - pat.len())
+        })
+        .collect();
+    let ids: Vec<usize> = (0..pats.len())
+        .filter(|&k| !pats[k].is_empty() && pats[k].len() <= n)
+        .collect();
+    let mut j = 0;
+    while j < n {
+        let q = p.add(j);
+        for (&k, (pv, last)) in ids.iter().zip(&vecs) {
+            if j > *last {
+                continue;
+            }
+            // a byte of `miss` is set where that start fails some position
+            let miss_at = |i: usize| {
+                let v = _mm256_loadu_si256(q.add(i) as *const __m256i);
+                _mm256_cmpeq_epi8(_mm256_and_si256(v, pv[i]), zero)
+            };
+            let m = pv.len();
+            let mut miss = miss_at(0);
+            let mut i = 1;
+            // the first four positions without branching; most blocks end here
+            while i < m.min(4) {
+                miss = _mm256_or_si256(miss, miss_at(i));
+                i += 1;
+            }
+            let mut bits = !(_mm256_movemask_epi8(miss) as u32);
+            while bits != 0 && i < m {
+                let end = (i + 4).min(m);
+                while i < end {
+                    miss = _mm256_or_si256(miss, miss_at(i));
+                    i += 1;
+                }
+                bits = !(_mm256_movemask_epi8(miss) as u32);
+            }
+            if *last - j < 31 {
+                bits &= (1u32 << (*last - j + 1)) - 1;
+            }
+            if bits != 0 {
+                f(k, j, bits);
+            }
+        }
+        j += 32;
     }
 }
 
@@ -439,6 +779,61 @@ mod tests {
     }
 
     #[test]
+    fn line_ends_match_naive() {
+        let mut x = 3u32;
+        for len in [0usize, 1, 63, 64, 65, 200, 5000] {
+            let s: Vec<u8> = (0..len)
+                .map(|_| {
+                    x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                    b"AC\n\rG"[(x >> 16) as usize % 5]
+                })
+                .collect();
+            let mut got = vec![];
+            let total = line_ends(&s, |p, cr| got.push((p, cr)));
+            let mut want = vec![];
+            let mut cr = 0;
+            for (p, &b) in s.iter().enumerate() {
+                if b == b'\n' {
+                    want.push((p, cr));
+                } else if b == b'\r' {
+                    cr += 1;
+                }
+            }
+            assert_eq!((got, total), (want, cr), "len {len}");
+        }
+    }
+
+    #[test]
+    fn fused_gt_scan_long() {
+        let mut x = 7u32;
+        for len in [0usize, 127, 128, 129, 255 * 128, 63 * 128 + 5, 100_000] {
+            let mut s: Vec<u8> = (0..len)
+                .map(|_| {
+                    x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                    b"ACGT\n\rNa"[(x >> 16) as usize % 8]
+                })
+                .collect();
+            assert_eq!(
+                find_gt_count_nl(&s),
+                find_gt_count_nl_scalar(&s),
+                "len {len}"
+            );
+            for at in [0, len / 3, len.saturating_sub(1)] {
+                if at < len {
+                    let keep = s[at];
+                    s[at] = b'>';
+                    assert_eq!(
+                        find_gt_count_nl(&s),
+                        find_gt_count_nl_scalar(&s),
+                        "len {len} at {at}"
+                    );
+                    s[at] = keep;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fused_gt_scan() {
         let mut s = vec![b'A'; 500];
         for i in (0..500).step_by(7) {
@@ -453,9 +848,92 @@ mod tests {
     }
 
     #[test]
+    fn motif_scan_matches_naive() {
+        let mut x = 5u32;
+        let mut rnd = || {
+            x = x.wrapping_mul(1103515245).wrapping_add(12345);
+            (x >> 16) as usize
+        };
+        let pats: Vec<Vec<u8>> = vec![
+            vec![1, 1],
+            vec![4, 31, 2],
+            vec![8, 8, 1, 4, 4, 4],
+            vec![16],
+            (0..40).map(|i| [1, 2, 4, 8][i % 4] | 16).collect(),
+        ];
+        for len in (0..100).chain([255, 1000, 4097]) {
+            let raw: Vec<u8> = (0..len).map(|_| b"ACGTNacgtnR\n"[rnd() % 12]).collect();
+            let mut cls = Vec::new();
+            strip_classify(&raw, &mut cls);
+            let want_cls: Vec<u8> = raw
+                .iter()
+                .filter(|&&b| b != b'\n')
+                .map(|&b| CLASS[b as usize])
+                .collect();
+            assert_eq!(cls, want_cls);
+            let n = cls.len();
+            cls.resize(n + 72, 0);
+            let mut naive = vec![];
+            for (k, p) in pats.iter().enumerate() {
+                for at in 0..n {
+                    if at + p.len() <= n && p.iter().enumerate().all(|(i, &c)| cls[at + i] & c != 0)
+                    {
+                        naive.push((k, at));
+                    }
+                }
+            }
+            fn push(hits: &mut Vec<(usize, usize)>, k: usize, j: usize, mut bits: u32) {
+                while bits != 0 {
+                    hits.push((k, j + bits.trailing_zeros() as usize));
+                    bits &= bits - 1;
+                }
+            }
+            let (mut a, mut b) = (vec![], vec![]);
+            motif_scan(&cls, n, &pats, |k, j, bits| push(&mut a, k, j, bits));
+            motif_scan_scalar(&cls, n, &pats, &mut |k, j, bits| push(&mut b, k, j, bits));
+            a.sort_unstable();
+            b.sort_unstable();
+            naive.sort_unstable();
+            assert_eq!(a, naive, "len {len}");
+            assert_eq!(b, naive, "len {len}");
+        }
+    }
+
+    #[test]
     fn strip() {
         let mut o = vec![];
         strip_newlines(b"AC\r\nGT\n\nA\r", &mut o);
         assert_eq!(o, b"ACGTA");
+        // SIMD and scalar paths agree with a naive filter, for every line
+        // layout (dense breaks, CRLF, none) and length, appending to `out`
+        let mut x = 99u32;
+        for density in [0u8, 1, 3, 40, 128, 255] {
+            for len in (0..200).chain([1000, 4099, 70_001]) {
+                let s: Vec<u8> = (0..len)
+                    .map(|_| {
+                        x = x.wrapping_mul(1103515245).wrapping_add(12345);
+                        let r = (x >> 16) as u8;
+                        if r < density / 2 {
+                            b'\n'
+                        } else if r < density {
+                            b'\r'
+                        } else {
+                            b"ACGTN"[r as usize % 5]
+                        }
+                    })
+                    .collect();
+                let want: Vec<u8> = b"xy"
+                    .iter()
+                    .chain(s.iter().filter(|&&b| b != b'\n' && b != b'\r'))
+                    .copied()
+                    .collect();
+                let mut a = b"xy".to_vec();
+                strip_newlines(&s, &mut a);
+                assert_eq!(a, want, "len {len} density {density}");
+                let mut b = b"xy".to_vec();
+                strip_scalar(&s, &mut b);
+                assert_eq!(b, want);
+            }
+        }
     }
 }

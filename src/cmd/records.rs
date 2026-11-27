@@ -1,9 +1,10 @@
 //! Record selection and per-record transforms: grep, filter, regex, seq,
 //! reverse, translate, head, rename, min.
 
+use super::pieces::{self, Plan, Pool};
 use super::{Ctx, Files, Width, Wrap};
 use crate::io::fasta::Record;
-use crate::io::output::Out;
+use crate::io::output::{Out, Wrapping};
 use crate::seq;
 use crate::translate::{Code, TABLES};
 use anyhow::{bail, Context, Result};
@@ -234,6 +235,7 @@ fn run_select(ctx: &Ctx, files: &[PathBuf], sel: &Select, wrap: &Wrap, count: bo
     ctx.each_input(files, |lab, _, r| {
         let mut n = 0u64;
         let mut found: HashSet<Vec<u8>> = HashSet::new();
+        r.skip_counts();
         while let Some(rec) = r.next()? {
             if !sel.hit(&rec) {
                 continue;
@@ -315,40 +317,104 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
     let transform = a.upper || a.lower || a.revcomp || a.remove_gaps;
     let mut out = ctx.out()?;
     let mut w = Width::new(&a.wrap, 80);
-    let mut buf = Vec::new();
-    ctx.each_input(&a.input.files, |_, _, r| {
-        while let Some(rec) = r.next()? {
-            if a.min_len.is_some() || a.max_len.is_some() {
-                let mut len = rec.seq_len() as u64;
-                if a.remove_gaps {
-                    // filters apply to the sequence as written out
-                    len -= (seq::count_byte(rec.seq, b'-') + seq::count_byte(rec.seq, b'.')) as u64;
-                }
-                if a.min_len.is_some_and(|m| len < m) || a.max_len.is_some_and(|m| len > m) {
-                    continue;
-                }
-            }
-            let head = if a.id_only { rec.id() } else { rec.head };
-            if !transform && !w.is_fixed() {
-                out.fasta_raw(head, rec.seq)?;
-                continue;
-            }
-            let width = w.for_raw(rec.seq);
-            rec.clean_seq(&mut buf);
-            if a.remove_gaps {
-                buf.retain(|&b| b != b'-' && b != b'.');
-            }
-            if a.upper {
-                buf.make_ascii_uppercase();
-            } else if a.lower {
-                buf.make_ascii_lowercase();
-            }
-            if a.revcomp {
-                seq::revcomp(&mut buf);
-            }
-            out.fasta(head, &buf, width)?;
+    // length as written out: gaps removed first if asked
+    let passes = |rec: &Record| {
+        if a.min_len.is_none() && a.max_len.is_none() {
+            return true;
         }
-        Ok(())
+        let mut len = rec.seq_len() as u64;
+        if a.remove_gaps {
+            len -= (seq::count_byte(rec.seq, b'-') + seq::count_byte(rec.seq, b'.')) as u64;
+        }
+        !(a.min_len.is_some_and(|m| len < m) || a.max_len.is_some_and(|m| len > m))
+    };
+    let head_of = |rec: &Record| if a.id_only { rec.id() } else { rec.head }.to_vec();
+    ctx.each_input(&a.input.files, |_, _, r| {
+        if !transform && !w.is_fixed() {
+            // records copied through as they are
+            while let Some(rec) = r.next()? {
+                if passes(&rec) {
+                    out.fasta_raw(&head_of(&rec), rec.seq)?;
+                }
+            }
+            return Ok(());
+        }
+        // without gap removal a piece's output position is known up front,
+        // so workers can wrap it too
+        let plan = Plan {
+            reverse: a.revcomp,
+            count: !a.remove_gaps,
+            ..Plan::default()
+        };
+        let mut wrap = Wrapping::new(0);
+        let pool = Pool::default();
+        pieces::run(
+            r,
+            ctx.threads,
+            plan,
+            |rec| passes(rec).then(|| (head_of(rec), w.for_raw(rec.seq))),
+            || (Vec::new(), Vec::new()),
+            |(buf, o): &mut (Vec<u8>, Vec<u8>), v| {
+                // cache-sized pieces: strip, transform, collect
+                o.clear();
+                let f = |p: &mut Vec<u8>| -> Result<(), std::convert::Infallible> {
+                    if a.remove_gaps {
+                        p.retain(|&b| b != b'-' && b != b'.');
+                    }
+                    if a.upper {
+                        p.make_ascii_uppercase();
+                    } else if a.lower {
+                        p.make_ascii_lowercase();
+                    }
+                    o.extend_from_slice(p);
+                    Ok(())
+                };
+                let _ = if a.revcomp {
+                    seq::revcomp_pieces(v.raw, buf, f)
+                } else {
+                    seq::clean_pieces(v.raw, buf, f)
+                };
+                let p = v.piece;
+                let m = &p.meta;
+                let mut t = pool.get();
+                if p.first() && p.last() {
+                    // a whole record: format it here too
+                    pieces::fasta_into(&mut t, &m.head, o, m.width);
+                    (true, t)
+                } else if plan.count {
+                    let n = o.len() as u64;
+                    let at = if a.revcomp {
+                        m.len - p.base - n
+                    } else {
+                        p.base
+                    };
+                    pieces::wrap_piece(&mut t, o, m.width, at, m.len, p.last());
+                    (true, t)
+                } else {
+                    t.extend_from_slice(o);
+                    (false, t)
+                }
+            },
+            |p, (done, o)| {
+                if done {
+                    if p.first() && !p.last() {
+                        out.header_line(&p.meta.head)?;
+                    }
+                    out.put(&o)?;
+                } else {
+                    if p.first() {
+                        out.header_line(&p.meta.head)?;
+                        wrap = Wrapping::new(p.meta.width);
+                    }
+                    out.put_wrapped(&o, &mut wrap)?;
+                    if p.last() {
+                        out.end_wrapped(&mut wrap)?;
+                    }
+                }
+                pool.put(o);
+                Ok(())
+            },
+        )
     })?;
     Ok(out.finish()?)
 }
@@ -402,40 +468,103 @@ pub fn translate(ctx: &Ctx, a: &TranslateArgs, default_frames: &str) -> Result<(
     }
     let code = Code::new(a.table)?;
     let frames = parse_frames(a.frames.as_deref().unwrap_or(default_frames))?;
-    let need_rc = frames.iter().any(|&f| f < 0);
     let mut out = ctx.out()?;
     let mut w = Width::new(&a.wrap, 80);
-    let (mut dna, mut rc, mut prot, mut head) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let need_rc = frames.iter().any(|&f| f < 0);
+    let need_fwd = frames.iter().any(|&f| f > 0);
+    // per record, per frame: forward proteins in order; reverse-frame
+    // proteins piece by piece (they are joined from the last piece back)
+    let mut prots: Vec<Vec<u8>> = vec![Vec::new(); frames.len()];
+    let mut rev_parts: Vec<Vec<Vec<u8>>> = vec![Vec::new(); frames.len()];
+    let mut head = Vec::new();
+    let plan = Plan {
+        before: 2,
+        after: 2,
+        count: true,
+        ..Plan::default()
+    };
     ctx.each_input(&a.input.files, |_, _, r| {
-        while let Some(rec) = r.next()? {
-            let width = w.for_raw(rec.seq);
-            rec.clean_seq(&mut dna);
-            if need_rc {
+        pieces::run(
+            r,
+            ctx.threads,
+            plan,
+            |rec| Some((rec.head.to_vec(), w.for_raw(rec.seq))),
+            || (Vec::new(), Vec::new()),
+            |(fwd, rc): &mut (Vec<u8>, Vec<u8>), v| {
+                let p = v.piece;
+                let (len, b) = (p.meta.len, p.base);
+                fwd.clear();
+                seq::strip_newlines(v.raw, fwd);
+                let n = fwd.len() as u64;
                 rc.clear();
-                rc.extend_from_slice(&dna);
-                seq::revcomp(&mut rc);
-            }
-            for &f in &frames {
-                let src = if f > 0 { &dna } else { &rc };
-                let skip = (f.unsigned_abs() as usize - 1).min(src.len());
-                prot.clear();
-                code.translate(&src[skip..], &mut prot);
-                if a.trim_stop && prot.last() == Some(&b'*') {
-                    prot.pop();
+                if need_rc {
+                    seq::strip_newlines(v.before, rc);
+                    rc.extend_from_slice(fwd);
+                    seq::revcomp(rc);
                 }
-                head.clear();
-                head.extend_from_slice(rec.id());
-                if frames.len() > 1 {
-                    head.extend_from_slice(format!("_frame={f}").as_bytes());
+                if need_fwd {
+                    seq::strip_newlines(v.after, fwd);
                 }
-                if let Some(d) = rec.desc() {
-                    head.push(b' ');
-                    head.extend_from_slice(d);
+                frames
+                    .iter()
+                    .map(|&f| {
+                        let o = f.unsigned_abs() as u64 - 1;
+                        // codons owned by this piece: those whose first base
+                        // (in the strand's own order) is in it
+                        let (buf, first) = if f > 0 {
+                            (&*fwd, b)
+                        } else {
+                            (&*rc, len - b - n)
+                        };
+                        let r0 = ((o + 3 - first % 3) % 3) as usize;
+                        let mut prot = Vec::new();
+                        if (r0 as u64) < n {
+                            let owned = (n as usize - r0).div_ceil(3);
+                            let cnt = owned.min((buf.len() - r0) / 3);
+                            code.translate(&buf[r0..r0 + 3 * cnt], &mut prot);
+                        }
+                        prot
+                    })
+                    .collect::<Vec<Vec<u8>>>()
+            },
+            |p, parts| {
+                for (i, part) in parts.into_iter().enumerate() {
+                    if frames[i] > 0 {
+                        prots[i].extend_from_slice(&part);
+                    } else {
+                        rev_parts[i].push(part);
+                    }
                 }
-                out.fasta(&head, &prot, width)?;
-            }
-        }
-        Ok(())
+                if !p.last() {
+                    return Ok(());
+                }
+                let full = &p.meta.head;
+                for (i, &f) in frames.iter().enumerate() {
+                    let mut prot = std::mem::take(&mut prots[i]);
+                    if f < 0 {
+                        for part in rev_parts[i].drain(..).rev() {
+                            prot.extend_from_slice(&part);
+                        }
+                    }
+                    if a.trim_stop && prot.last() == Some(&b'*') {
+                        prot.pop();
+                    }
+                    head.clear();
+                    head.extend_from_slice(crate::io::fasta::id_of(full));
+                    if frames.len() > 1 {
+                        head.extend_from_slice(format!("_frame={f}").as_bytes());
+                    }
+                    if let Some(d) = crate::io::fasta::desc_of(full) {
+                        head.push(b' ');
+                        head.extend_from_slice(d);
+                    }
+                    out.fasta(&head, &prot, p.meta.width)?;
+                    prot.clear();
+                    prots[i] = prot;
+                }
+                Ok(())
+            },
+        )
     })?;
     Ok(out.finish()?)
 }
@@ -447,6 +576,7 @@ pub fn head(ctx: &Ctx, a: &HeadArgs) -> Result<()> {
     let mut left = a.number;
     if left > 0 {
         ctx.each_input(&a.input.files, |_, _, r| {
+            r.skip_counts();
             while left > 0 {
                 let Some(rec) = r.next()? else { break };
                 write_rec(&mut out, &rec, &mut w, &mut buf)?;
@@ -488,6 +618,7 @@ pub fn rename(ctx: &Ctx, a: &RenameArgs) -> Result<()> {
     let mut unmapped = 0u64;
     let mut id = Vec::new();
     ctx.each_input(&a.input.files, |_, _, r| {
+        r.skip_counts();
         while let Some(rec) = r.next()? {
             n += 1;
             id.clear();

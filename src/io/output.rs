@@ -7,10 +7,54 @@ use std::io::{self, Write};
 use std::path::Path;
 
 const CAP: usize = 1 << 20;
+/// Spare capacity kept for `put_line`'s overlapping stores.
+const SLACK: usize = 32;
+
+/// Copies `n` bytes with 32-byte moves (the last one overlapping) when
+/// `n >= 32`. Never reads outside `src[..n]` or writes outside `dst[..n]`.
+#[inline(always)]
+unsafe fn copy_short(src: *const u8, dst: *mut u8, n: usize) {
+    use std::ptr::{read_unaligned, write_unaligned};
+    if n < 32 {
+        std::ptr::copy_nonoverlapping(src, dst, n);
+        return;
+    }
+    let mut i = 0;
+    while i + 32 <= n {
+        write_unaligned(
+            dst.add(i) as *mut [u8; 32],
+            read_unaligned(src.add(i) as *const [u8; 32]),
+        );
+        i += 32;
+    }
+    if i < n {
+        write_unaligned(
+            dst.add(n - 32) as *mut [u8; 32],
+            read_unaligned(src.add(n - 32) as *const [u8; 32]),
+        );
+    }
+}
 
 enum Sink {
     Plain(Box<dyn Write>),
     Bgzf(ParWriter),
+}
+
+/// Line-wrapping state for sequence written in pieces (`Out::put_wrapped`).
+pub struct Wrapping {
+    pub width: usize,
+    col: usize,
+    any: bool,
+}
+
+impl Wrapping {
+    pub fn new(width: usize) -> Self {
+        Wrapping {
+            width,
+            col: 0,
+            any: false,
+        }
+    }
 }
 
 pub struct Out {
@@ -150,9 +194,72 @@ impl Out {
             return self.byte(b'\n');
         }
         for line in seq.chunks(width) {
-            self.put(line)?;
+            self.put_line(line)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `>head` and a newline.
+    pub fn header_line(&mut self, head: &[u8]) -> io::Result<()> {
+        self.byte(b'>')?;
+        self.put(head)?;
+        self.byte(b'\n')
+    }
+
+    /// Writes sequence bases wrapped at `wrap.width` (0 = one line),
+    /// continuing the line `wrap` was left on. End with `end_wrapped`.
+    #[inline]
+    pub fn put_wrapped(&mut self, mut s: &[u8], wrap: &mut Wrapping) -> io::Result<()> {
+        wrap.any |= !s.is_empty();
+        let width = wrap.width;
+        if width == 0 {
+            return self.put(s);
+        }
+        while !s.is_empty() {
+            let take = (width - wrap.col).min(s.len());
+            if wrap.col + take == width {
+                self.put_line(&s[..take])?;
+                wrap.col = 0;
+            } else {
+                self.put(&s[..take])?;
+                wrap.col += take;
+            }
+            s = &s[take..];
+        }
+        Ok(())
+    }
+
+    /// Writes `line` and a newline, copying with fixed-size moves rather
+    /// than a `memcpy` call (lines are short and there are millions).
+    #[inline]
+    fn put_line(&mut self, line: &[u8]) -> io::Result<()> {
+        let need = line.len() + 1;
+        if self.buf.len() + need + SLACK > CAP {
+            self.flush_buf()?;
+            if need + SLACK > CAP {
+                self.put(line)?;
+                return self.byte(b'\n');
+            }
+        }
+        let len = self.buf.len();
+        // Safety: capacity is CAP and len + need + SLACK <= CAP, so writes
+        // (which may run up to 32 bytes past the line) stay inside it; reads
+        // stay inside `line`.
+        unsafe {
+            let dst = self.buf.as_mut_ptr().add(len);
+            copy_short(line.as_ptr(), dst, line.len());
+            *dst.add(line.len()) = b'\n';
+            self.buf.set_len(len + need);
+        }
+        Ok(())
+    }
+
+    /// Ends a wrapped sequence: the same lines as `seq_lines` would write.
+    pub fn end_wrapped(&mut self, wrap: &mut Wrapping) -> io::Result<()> {
+        if wrap.col > 0 || (wrap.width == 0 && wrap.any) {
             self.byte(b'\n')?;
         }
+        *wrap = Wrapping::new(wrap.width);
         Ok(())
     }
 

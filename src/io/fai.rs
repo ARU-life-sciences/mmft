@@ -3,13 +3,14 @@
 use super::bgzf::{self, RandomReader};
 use super::fasta::{id_of, Format};
 use super::input::{self, Compression};
+use super::scan;
 use crate::seq;
 use anyhow::{bail, Context, Result};
-use memchr::memchr;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -112,23 +113,31 @@ pub fn load_if_fresh(fasta: &Path) -> Result<Option<Fai>> {
     Ok(Some(read_fai(&p)?))
 }
 
-enum Src {
-    Plain(BufReader<File>),
-    Bgzf(RandomReader),
-}
-
-/// Random access to sequences of an indexed FASTA (plain or BGZF).
+/// A FASTA file with a usable index, for random access.
 pub struct Indexed {
     pub fai: Fai,
-    src: Src,
-    raw: Vec<u8>,
+    path: PathBuf,
+    kind: Kind,
+}
+
+enum Kind {
+    /// plain FASTA: regions are copied straight out of a shared mapping
+    Plain(Option<Arc<memmap2::Mmap>>),
+    /// BGZF: each fetcher seeks through the blocks with the `.gzi`
+    Bgzf(Arc<Vec<(u64, u64)>>),
+}
+
+/// Reads regions of an `Indexed` file; one per thread.
+pub enum Fetcher {
+    Plain(Option<Arc<memmap2::Mmap>>, Vec<u8>),
+    Bgzf(RandomReader, Vec<u8>),
 }
 
 impl Indexed {
     /// True if reads go through BGZF blocks (each random read inflates a
     /// whole 64 KiB block), false for plain files (exact reads).
     pub fn is_bgzf(&self) -> bool {
-        matches!(self.src, Src::Bgzf(_))
+        matches!(self.kind, Kind::Bgzf(_))
     }
 
     /// Opens `fasta` with its index, if a usable one exists: `.fai` for plain
@@ -141,8 +150,18 @@ impl Indexed {
         let Some(fai) = load_if_fresh(fasta)? else {
             return Ok(None);
         };
-        let src = match comp {
-            Compression::Plain => Src::Plain(BufReader::with_capacity(1 << 16, File::open(fasta)?)),
+        let kind = match comp {
+            Compression::Plain => {
+                let f = File::open(fasta)?;
+                // Safety: read-only map; as elsewhere, the file is assumed not
+                // to be truncated while it is read
+                let map = if f.metadata()?.len() > 0 {
+                    Some(Arc::new(unsafe { memmap2::Mmap::map(&f)? }))
+                } else {
+                    None
+                };
+                Kind::Plain(map)
+            }
             Compression::Bgzf => {
                 let gp = gzi_path(fasta);
                 let gzi = if gp.exists() && fresh(fasta, &gp) {
@@ -152,20 +171,31 @@ impl Indexed {
                     // than decompressing everything
                     bgzf::scan_blocks(fasta)?
                 };
-                Src::Bgzf(RandomReader::open(fasta, gzi)?)
+                Kind::Bgzf(Arc::new(gzi))
             }
             Compression::Gzip => unreachable!(),
         };
         Ok(Some(Indexed {
             fai,
-            src,
-            raw: Vec::new(),
+            path: fasta.to_path_buf(),
+            kind,
         }))
     }
 
-    /// Appends bases `[start, end)` (0-based) of entry `i` to `out`.
-    pub fn fetch(&mut self, i: usize, start: u64, end: u64, out: &mut Vec<u8>) -> Result<()> {
-        let e = &self.fai.entries[i];
+    /// A reader for regions (each thread needs its own).
+    pub fn fetcher(&self) -> Result<Fetcher> {
+        Ok(match &self.kind {
+            Kind::Plain(m) => Fetcher::Plain(m.clone(), Vec::new()),
+            Kind::Bgzf(g) => {
+                Fetcher::Bgzf(RandomReader::open(&self.path, Arc::clone(g))?, Vec::new())
+            }
+        })
+    }
+}
+
+impl Fetcher {
+    /// Appends bases `[start, end)` (0-based) of sequence `e` to `out`.
+    pub fn fetch(&mut self, e: &Entry, start: u64, end: u64, out: &mut Vec<u8>) -> Result<()> {
         let end = end.min(e.len);
         if start >= end {
             return Ok(());
@@ -175,24 +205,25 @@ impl Indexed {
         }
         let at = |p: u64| e.offset + (p / e.line_bases) * e.line_width + p % e.line_bases;
         let (from, to) = (at(start), at(end - 1) + 1);
-        let n = (to - from) as usize;
-        self.raw.clear();
-        match &mut self.src {
-            Src::Plain(f) => {
-                f.seek(SeekFrom::Start(from))?;
-                self.raw.resize(n, 0);
-                f.read_exact(&mut self.raw)
-                    .context("FASTA shorter than its .fai says (stale index?)")?;
+        let stale = || anyhow::anyhow!("FASTA shorter than its .fai says (stale index?)");
+        let raw: &[u8] = match self {
+            Fetcher::Plain(m, _) => {
+                let m = m.as_deref().ok_or_else(stale)?;
+                m.get(from as usize..to as usize).ok_or_else(stale)?
             }
-            Src::Bgzf(r) => r.read_at(from, n, &mut self.raw)?,
-        }
-        if memchr::memmem::find(&self.raw, b"\n>").is_some() {
+            Fetcher::Bgzf(r, raw) => {
+                raw.clear();
+                r.read_at(from, (to - from) as usize, raw)?;
+                raw
+            }
+        };
+        if memchr::memmem::find(raw, b"\n>").is_some() {
             bail!(
                 "index points outside sequence {} (stale .fai?)",
                 String::from_utf8_lossy(&e.name)
             );
         }
-        seq::strip_newlines(&self.raw, out);
+        seq::strip_newlines(raw, out);
         Ok(())
     }
 }
@@ -235,16 +266,29 @@ impl Lines {
         }
     }
 
-    fn feed(&mut self, chunk: &[u8]) {
-        let mut s = chunk;
-        while let Some(i) = memchr(b'\n', s) {
-            self.cur_bytes += i as u64 + 1;
-            self.cur_bases += (i - seq::count_byte(&s[..i], b'\r')) as u64;
-            self.end_line(true);
-            s = &s[i + 1..];
+    /// Replays a record's line summary through the checks.
+    fn from_summary(ls: &scan::LineSum) -> Lines {
+        let mut l = Lines::default();
+        let line = |l: &mut Lines, b: u64, w: u64, nl: bool| {
+            l.cur_bases = b;
+            l.cur_bytes = w;
+            l.end_line(nl);
+        };
+        if ls.has_nl {
+            line(&mut l, ls.head.0, ls.head.1, true);
+            for &(b, w, n) in &ls.runs {
+                // after a few equal lines the state no longer changes
+                for _ in 0..n.min(3) {
+                    line(&mut l, b, w, true);
+                }
+                l.bases += b * n.saturating_sub(3);
+            }
         }
-        self.cur_bytes += s.len() as u64;
-        self.cur_bases += (s.len() - seq::count_byte(s, b'\r')) as u64;
+        l.cur_bases = ls.frag.0;
+        l.cur_bytes = ls.frag.1;
+        l.bad |= ls.bad;
+        l.finish();
+        l
     }
 
     fn finish(&mut self) {
@@ -268,22 +312,19 @@ pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
         );
     }
     let mut r = input::open_reader(Some(fasta), threads)?;
-    let mut head = Vec::new();
+    if r.next_header(&mut Vec::new())? == Some(Format::Fastq) {
+        bail!("faidx: FASTQ indexes are not supported");
+    }
+    drop(r);
     let mut entries = Vec::new();
     let mut names = std::collections::HashSet::new();
-    loop {
-        let mut lines = Lines::default();
-        if !r.next_streaming(&mut head, |c| {
-            lines.feed(c);
-            Ok(())
-        })? {
-            break;
-        }
-        if r.format() == Some(Format::Fastq) {
-            bail!("faidx: FASTQ indexes are not supported");
-        }
-        lines.finish();
-        let name = id_of(&head).to_vec();
+    let want = scan::Want {
+        lines: true,
+        ..Default::default()
+    };
+    scan::records(Some(fasta), threads, want, |rec| {
+        let lines = Lines::from_summary(rec.lines);
+        let name = id_of(rec.head).to_vec();
         if lines.bad {
             bail!(
                 "sequence '{}' has lines of different lengths, so it can't be indexed; rewrap first, e.g. `mmft seq -w 80 {} > fixed.fa`",
@@ -300,16 +341,17 @@ pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
         if lines.bases == 0 {
             // samtools leaves empty sequences out of the index (and rejects
             // a line length of 0), so do the same
-            continue;
+            return Ok(());
         }
         entries.push(Entry {
             name,
             len: lines.bases,
-            offset: r.seq_offset(),
+            offset: rec.offset,
             line_bases: lines.lb,
             line_width: lines.lw,
         });
-    }
+        Ok(())
+    })?;
     Ok(entries)
 }
 
