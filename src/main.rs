@@ -1,398 +1,177 @@
-use anyhow::Result;
-use clap::{crate_version, Arg, Command};
-use clap::{value_parser, ArgAction};
+use clap::{Parser, Subcommand};
+use mmft::cmd;
 use std::path::PathBuf;
-use std::process;
 
-use mmft::fasta::extract;
-use mmft::fasta::filter;
-use mmft::fasta::gc;
-use mmft::fasta::length;
-use mmft::fasta::merge;
-use mmft::fasta::min;
-use mmft::fasta::n50;
-use mmft::fasta::number;
-use mmft::fasta::regex;
-use mmft::fasta::reverse;
-use mmft::fasta::sample;
-use mmft::fasta::skew;
-use mmft::fasta::split;
-use mmft::fasta::stats;
-use mmft::fasta::telomere;
-use mmft::fasta::translate;
+const ABOUT: &str = "mmft: a minimal, fast FASTA toolkit.
 
-fn main() -> Result<()> {
-    let matches = Command::new("mmft")
-        .version(crate_version!())
-        .author("Max Brown <max.carter-brown@aru.ac.uk>")
-        .about("My Minimal Fasta Toolkit")
-        .propagate_version(true)
-        .arg_required_else_help(true)
-        .subcommand(
-            Command::new("len")
-                .about("Calculate lengths of fasta file records.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("extract")
-                        .long("extract")
-                        .short('e')
-                        .value_parser(value_parser!(usize))
-                        .num_args(1)
-                        .required(false)
-                        .help("Fasta records with a length greater than specified are printed."),
-                )
-                .arg(Arg::new("less")
-                    .long("less")
-                    .action(ArgAction::SetTrue)
-                    .short('l').help(
-                    "Print records with lengths less than value of extract. Default is greater.",
-                )),
-        )
-        .subcommand(
-            Command::new("gc")
-                .about("Calculate GC content of fasta file records.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                ),
-        )
-        .subcommand(
-            Command::new("n50")
-                .about("Calculate n50 of fasta files.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                ),
-        )
-        .subcommand(
-            Command::new("regex")
-                .about("Extract fasta records using regex on headers.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("regex")
-                        .short('r')
-                        .long("regex")
-                        .num_args(1)
-                        .required(true)
-                        .help("Regex to compile."),
-                )
-                .arg(
-                    Arg::new("inverse")
-                        .short('i')
-                        .long("inverse")
-                        .action(ArgAction::SetTrue)
-                        .help("Inverse regex match."),
-                ),
-        )
-        .subcommand(
-            Command::new("extract")
-                .about("Extract (sub)sequence within a fasta file record.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("region")
-                        .short('r')
-                        .long("region")
-                        .num_args(1)
-                        .required(true)
-                        .help("Numeric region to extract."),
-                ),
-        )
-        .subcommand(
-            Command::new("num")
-                .about("Calculate number and total base count of fasta file records.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                ),
-        )
-        .subcommand(
-            Command::new("merge")
-                .about(
-                    "Merge sequence records within/between fasta files into a single fasta record.",
-                )
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("track")
-                        .short('t')
-                        .long("track")
-                        .action(ArgAction::SetTrue)
-                        .help("Keep track of record indexes in fasta header")
-                )
-                .arg(Arg::new("pad")
-                        .short('p')
-                        .long("pad")
-                        .help("Number of N's to insert between merged contigs")
-                        .value_parser(clap::value_parser!(usize))
-                        .default_value("0"))
-                .arg(
-                    Arg::new("header")
-                        .long("header")
-                        .num_args(1)
-                        .help("Name of output fasta header."),
-                ),
-        )
-        .subcommand(
-            Command::new("trans")
-                .about("Translate a fasta into all six frames.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                ),
-        )
-        .subcommand(
-            Command::new("filter")
-                .about("Filter sequences on a file of ID's")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("file")
-                        .short('f')
-                        .long("file")
-                        .num_args(1)
-                        .required(true)
-                        .help("Name of text file with one ID per line."),
-                ),
-        )
-        .subcommand(
-            Command::new("sample")
-                .about("Randomly sample records from a fasta file.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("sample-number")
-                        .short('n')
-                        .long("sample-number")
-                        .value_parser(value_parser!(i32))
-                        .num_args(1)
-                        .required_unless_present("sample-size")
-                        .help("Number of records to sample."),
-                )
-                .arg(
-                    Arg::new("sample-size")
-                        .short('s')
-                        .long("sample-size")
-                        .value_parser(value_parser!(String))
-                        .num_args(1)
-                        .required_unless_present("sample-number")
-                        .help("Target file size for the sampled sequences (e.g. 10Mb, 3Kb, 5Gb)")
-                ),
-        )
-        .subcommand(
-            Command::new("reverse")
-                .about("Reverse complement each record in an input fasta")
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-        )
-        .subcommand(
-            Command::new("min")
-                .about("Return the lexicographically minimal rotation of fasta file record sequences.")
-                // output file name
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                ),
-        )
-        .subcommand(
-            Command::new("split")
-                .about("Split a fasta into multiple files based on record count.")
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("number")
-                        .short('n')
-                        .long("number")
-                        .value_parser(value_parser!(i32))
-                        .num_args(1)
-                        .required(true)
-                        .help("Number of records per file."),
-                )
-                .arg(
-                    Arg::new("dir")
-                        .short('d')
-                        .long("dir")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(1)
-                        .default_value(".")
-                        .help(
-                            "Output directory for split files. Default is current working directory.",
-                        ),
+Every command reads FASTA (or 4-line FASTQ) from files or stdin, plain, gzip or
+BGZF (detected from the bytes, not the name). BGZF is decompressed on several
+threads. Commands that only need names or lengths use a fresh .fai index if one
+exists, and `extract` seeks through .fai/.gzi indexes instead of reading the
+whole file. Tables are tab-separated; coordinates in regions are 1-based
+inclusive, and BED output is 0-based half-open.";
 
-                )
-        )
-        .subcommand(
-            Command::new("stats")
-                .about("Aggregate per-file assembly statistics (n_seqs, total_bp, GC%, N%, N50/L50, auN) in a single pass.")
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                ),
-        )
-        .subcommand(
-            Command::new("telomere")
-                .about("Scan contig ends for canonical telomere repeat motifs.")
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("motif")
-                        .short('m')
-                        .long("motif")
-                        .num_args(1)
-                        .required(false)
-                        .help("Telomere repeat motif to search for (e.g. TTAGGG). Defaults to trying a built-in set of known eukaryotic motifs."),
-                )
-                .arg(
-                    Arg::new("window")
-                        .short('w')
-                        .long("window")
-                        .value_parser(value_parser!(usize))
-                        .num_args(1)
-                        .required(false)
-                        .help("Number of bases from each end of the contig to search. Default 10000."),
-                )
-                .arg(
-                    Arg::new("min-repeats")
-                        .long("min-repeats")
-                        .value_parser(value_parser!(usize))
-                        .num_args(1)
-                        .required(false)
-                        .help("Minimum number of consecutive repeat units required to report a match. Default 3."),
-                ),
-        )
-        .subcommand(
-            Command::new("skew")
-                .about("Calculate GC skew ((G-C)/(G+C)) per window along each sequence, plus its cumulative sum.")
-                .arg(
-                    Arg::new("fasta")
-                        .value_parser(value_parser!(PathBuf))
-                        .num_args(0..)
-                        .help("Input fasta file path(s)."),
-                )
-                .arg(
-                    Arg::new("window")
-                        .short('w')
-                        .long("window")
-                        .value_parser(value_parser!(usize))
-                        .num_args(1)
-                        .required(false)
-                        .help("Window size in bases. Default 1000."),
-                ),
-        )
-        .get_matches();
+const EXAMPLES: &str = "\
+Examples:
+  mmft stats genome.fa.gz                       assembly stats (N50, contig N50, gaps, GC...)
+  mmft len genome.fa.gz | sort -k2,2nr | head   longest sequences
+  mmft extract genome.fa.gz chr1:1-1000 chrM    regions (fast with .fai/.gzi)
+  mmft extract -b genes.bed genome.fa           BED regions; strand '-' rows reverse-complemented
+  mmft grep -p chr1,chr2 genome.fa              records by ID (-f ids.txt, -r REGEX, -v)
+  mmft seq -m 1000 -i -w 0 asm.fa               length >= 1000, ID only, unwrapped
+  mmft gaps asm.fa > gaps.bed                   N runs as BED
+  mmft locate -p GAATTC genome.fa               motif hits (IUPAC ok, both strands) as BED
+  mmft translate -T 5 mito_cds.fa               translate with genetic code 5
+  mmft faidx genome.fa.gz                       build .fai (+ .gzi) like samtools
+  mmft sort -o sorted.fa.gz asm.fa              longest first, written as BGZF
 
-    // feed command line options to each main function
-    match matches.subcommand() {
-        Some(("len", matches)) => {
-            length::get_lengths(matches)?;
+Run `mmft <command> -h` for a command's options.";
+
+#[derive(Parser)]
+#[command(
+    name = "mmft",
+    version,
+    about = "mmft: a minimal, fast FASTA toolkit",
+    long_about = ABOUT,
+    after_help = EXAMPLES,
+    propagate_version = true,
+    arg_required_else_help = true,
+    max_term_width = 100
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+
+    /// Threads for BGZF (de)compression [default: $LSB_DJOB_NUMPROC, else min(4, cores)]
+    #[arg(short = 'j', long, global = true, value_name = "N")]
+    threads: Option<usize>,
+
+    /// Write output to FILE instead of stdout; a .gz/.bgz name writes BGZF (indexable)
+    #[arg(short = 'o', long, global = true, value_name = "FILE")]
+    output: Option<PathBuf>,
+
+    /// Ignore .fai/.gzi indexes even when present and fresh
+    #[arg(long, global = true)]
+    no_index: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Sequence lengths: ID, length (per record)
+    #[command(visible_alias = "lengths")]
+    Len(cmd::report::LenArgs),
+    /// Sequence IDs, or full headers with -f
+    Names(cmd::report::NamesArgs),
+    /// Record count and total bases per file
+    #[command(visible_alias = "count")]
+    Num(cmd::report::NumArgs),
+    /// N50 per file
+    N50(cmd::report::NumArgs),
+    /// Assembly statistics per file: N50/L50/N90, auN, contig N50, gaps, GC%, N%, soft-masked %
+    Stats(cmd::report::StatsArgs),
+    /// GC fraction per record (G+C over A+C+G+T; N excluded)
+    Gc(cmd::report::PerRecordArgs),
+    /// Base composition per record: A C G T N other, GC%, soft-masked %
+    Comp(cmd::report::PerRecordArgs),
+    /// N runs (assembly gaps) as BED: ID, start, end, length
+    Gaps(cmd::report::GapsArgs),
+    /// Find motif occurrences (exact or IUPAC, both strands) as BED
+    Locate(cmd::motif::LocateArgs),
+    /// Extract regions: NAME, NAME:START-END, BED, region file; random access via .fai/.gzi
+    #[command(visible_alias = "subseq")]
+    Extract(cmd::extract::ExtractArgs),
+    /// Build a samtools-compatible .fai (+ .gzi for BGZF); with regions, extract them
+    #[command(visible_alias = "index")]
+    Faidx(cmd::extract::FaidxArgs),
+    /// Select records by ID (-p, -f) and/or header regex (-r); -v inverts
+    Grep(cmd::records::GrepArgs),
+    /// Select records whose ID is listed in a file (same as grep -f)
+    Filter(cmd::records::FilterArgs),
+    /// Select records whose header matches a regex (same as grep -r)
+    Regex(cmd::records::RegexArgs),
+    /// Transform records: rewrap, case, reverse-complement, length filter, ID only, degap
+    Seq(cmd::records::SeqArgs),
+    /// Reverse-complement every record (IUPAC aware)
+    #[command(visible_aliases = ["revcomp", "rc"])]
+    Reverse(cmd::records::WrapFiles),
+    /// Translate DNA to protein (NCBI genetic codes, IUPAC aware, any frames)
+    Translate(cmd::records::TranslateArgs),
+    /// Six-frame translation (translate -f 6)
+    #[command(hide = true)]
+    Trans(cmd::records::TranslateArgs),
+    /// First N records
+    Head(cmd::records::HeadArgs),
+    /// Random sample of records: a number, a fraction, or a total size (seeded)
+    Sample(cmd::reorder::SampleArgs),
+    /// Sort records by length (longest first) or by name (natural order)
+    Sort(cmd::reorder::SortArgs),
+    /// Drop duplicate records, by sequence (default) or by ID
+    Dedup(cmd::reorder::DedupArgs),
+    /// Rename records: map file, prefix, or numbering
+    Rename(cmd::records::RenameArgs),
+    /// Concatenate all records into one sequence (optional N padding)
+    Merge(cmd::reorder::MergeArgs),
+    /// Split into files: N records each, P parts, or one file per record
+    Split(cmd::reorder::SplitArgs),
+    /// Rotate each circular sequence to its minimal rotation over both strands
+    Min(cmd::records::WrapFiles),
+    /// Telomeric repeat counts at each sequence end
+    Telomere(cmd::motif::TelomereArgs),
+    /// GC skew (G-C)/(G+C) in windows, with cumulative skew
+    Skew(cmd::motif::SkewArgs),
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let ctx = cmd::Ctx {
+        threads: cli
+            .threads
+            .unwrap_or_else(mmft::util::default_threads)
+            .max(1),
+        output: cli.output,
+        no_index: cli.no_index,
+    };
+    use cmd::*;
+    let res = match &cli.cmd {
+        Cmd::Len(a) => report::len(&ctx, a),
+        Cmd::Names(a) => report::names(&ctx, a),
+        Cmd::Num(a) => report::num(&ctx, a),
+        Cmd::N50(a) => report::n50(&ctx, a),
+        Cmd::Stats(a) => report::stats(&ctx, a),
+        Cmd::Gc(a) => report::gc(&ctx, a),
+        Cmd::Comp(a) => report::comp(&ctx, a),
+        Cmd::Gaps(a) => report::gaps(&ctx, a),
+        Cmd::Locate(a) => motif::locate(&ctx, a),
+        Cmd::Extract(a) => extract::extract(&ctx, a),
+        Cmd::Faidx(a) => extract::faidx(&ctx, a),
+        Cmd::Grep(a) => records::grep(&ctx, a),
+        Cmd::Filter(a) => records::filter(&ctx, a),
+        Cmd::Regex(a) => records::regex(&ctx, a),
+        Cmd::Seq(a) => records::seq(&ctx, a),
+        Cmd::Reverse(a) => records::reverse(&ctx, a),
+        Cmd::Translate(a) => records::translate(&ctx, a, "1"),
+        Cmd::Trans(a) => records::translate(&ctx, a, "6"),
+        Cmd::Head(a) => records::head(&ctx, a),
+        Cmd::Sample(a) => reorder::sample(&ctx, a),
+        Cmd::Sort(a) => reorder::sort(&ctx, a),
+        Cmd::Dedup(a) => reorder::dedup(&ctx, a),
+        Cmd::Rename(a) => records::rename(&ctx, a),
+        Cmd::Merge(a) => reorder::merge(&ctx, a),
+        Cmd::Split(a) => reorder::split(&ctx, a),
+        Cmd::Min(a) => records::min(&ctx, a),
+        Cmd::Telomere(a) => motif::telomere(&ctx, a),
+        Cmd::Skew(a) => motif::skew(&ctx, a),
+    };
+    if let Err(e) = res {
+        // `mmft ... | head` closing the pipe early is not an error
+        let broken_pipe = e.chain().any(|c| {
+            c.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+        });
+        if broken_pipe {
+            std::process::exit(0);
         }
-        Some(("gc", matches)) => {
-            gc::get_gc(matches)?;
-        }
-        Some(("n50", matches)) => {
-            n50::get_n50(matches)?;
-        }
-        Some(("regex", matches)) => {
-            regex::regex_sequences(matches)?;
-        }
-        Some(("extract", matches)) => {
-            extract::extract_region(matches)?;
-        }
-        Some(("num", matches)) => {
-            number::get_number_seq_bases(matches)?;
-        }
-        Some(("merge", matches)) => {
-            merge::merge_fastas(matches)?;
-        }
-        Some(("filter", matches)) => {
-            filter::filter_sequences(matches)?;
-        }
-        Some(("trans", matches)) => {
-            translate::six_frame_translate(matches)?;
-        }
-        Some(("sample", matches)) => {
-            sample::sample(matches)?;
-        }
-        Some(("reverse", matches)) => reverse::reverse(matches)?,
-        Some(("min", matches)) => {
-            min::min(matches)?;
-        }
-        Some(("split", matches)) => {
-            split::split_fasta(matches)?;
-        }
-        Some(("stats", matches)) => {
-            stats::get_stats(matches)?;
-        }
-        Some(("telomere", matches)) => {
-            telomere::find_telomeres(matches)?;
-        }
-        Some(("skew", matches)) => {
-            skew::get_skew(matches)?;
-        }
-        _ => {
-            println!("Subcommand invalid, run with '--help' for subcommand options. Exiting.");
-            process::exit(1);
-        }
+        eprintln!("mmft: error: {e:#}");
+        std::process::exit(1);
     }
-    Ok(())
 }

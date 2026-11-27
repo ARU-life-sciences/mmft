@@ -1,0 +1,587 @@
+//! BGZF (blocked gzip, as written by `bgzip`/htslib) support.
+//!
+//! * [`ParReader`]: a `Read` that inflates BGZF blocks on a pool of worker
+//!   threads with libdeflate and hands them back in order. BGZF blocks are
+//!   independent deflate streams with their uncompressed size and CRC in the
+//!   footer, so they can be decompressed in parallel without any guessing.
+//! * [`RandomReader`]: seeks straight to the block holding an uncompressed
+//!   offset, using a `.gzi` index (for `extract`/`faidx` on `.fa.gz`).
+//! * [`ParWriter`]: compresses output into BGZF blocks in parallel, so
+//!   `-o out.fa.gz` is both fast and indexable by `mmft faidx`/`samtools faidx`.
+
+use libdeflater::{CompressionLvl, Compressor, Decompressor};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+/// Blocks handed to one worker at a time (~2 MiB uncompressed).
+const BLOCKS_PER_JOB: usize = 32;
+/// Max uncompressed payload per BGZF block (same as htslib).
+const BLOCK_DATA: usize = 0xff00;
+/// The 28-byte empty block htslib writes as an end-of-file marker.
+pub const EOF_BLOCK: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+fn bad(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// True if `head` (the first bytes of a stream) looks like a BGZF block header.
+pub fn is_bgzf(head: &[u8]) -> bool {
+    head.len() >= 16
+        && head[0] == 0x1f
+        && head[1] == 0x8b
+        && head[2] == 8
+        && head[3] & 4 != 0
+        && head[12] == b'B'
+        && head[13] == b'C'
+}
+
+#[derive(Clone, Copy)]
+struct BlockInfo {
+    /// start of the deflate payload inside the job's `data`
+    start: usize,
+    clen: usize,
+    crc: u32,
+    isize: u32,
+}
+
+/// Reads one BGZF block, appending its deflate payload to `data`. Returns
+/// `Ok(None)` at a clean end of stream, and the block's total compressed size.
+fn read_block<R: Read>(r: &mut R, data: &mut Vec<u8>) -> io::Result<Option<(BlockInfo, u64)>> {
+    let mut hdr = [0u8; 12];
+    let mut got = 0;
+    while got < 12 {
+        match r.read(&mut hdr[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if got == 0 {
+        return Ok(None);
+    }
+    if got < 12 {
+        return Err(bad("truncated BGZF block header"));
+    }
+    if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 8 || hdr[3] & 4 == 0 {
+        return Err(bad(
+            "not a BGZF block (file mixes BGZF and plain gzip, or is corrupt)",
+        ));
+    }
+    let xlen = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
+    let mut extra = [0u8; 256];
+    if xlen > extra.len() {
+        return Err(bad("BGZF extra field too long"));
+    }
+    r.read_exact(&mut extra[..xlen])?;
+    let mut bsize = None;
+    let mut i = 0;
+    while i + 4 <= xlen {
+        let slen = u16::from_le_bytes([extra[i + 2], extra[i + 3]]) as usize;
+        if extra[i] == b'B' && extra[i + 1] == b'C' && slen == 2 && i + 6 <= xlen {
+            bsize = Some(u16::from_le_bytes([extra[i + 4], extra[i + 5]]) as usize);
+        }
+        i += 4 + slen;
+    }
+    let total = bsize.ok_or_else(|| bad("gzip member without BGZF 'BC' field"))? + 1;
+    let rest = total
+        .checked_sub(12 + xlen + 8)
+        .ok_or_else(|| bad("BGZF block size too small"))?;
+    let start = data.len();
+    data.resize(start + rest + 8, 0);
+    r.read_exact(&mut data[start..])?;
+    let f = &data[start + rest..];
+    let crc = u32::from_le_bytes([f[0], f[1], f[2], f[3]]);
+    let isize = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+    if isize as usize > 65536 {
+        return Err(bad("BGZF block claims more than 64 KiB of data"));
+    }
+    data.truncate(start + rest);
+    Ok(Some((
+        BlockInfo {
+            start,
+            clen: rest,
+            crc,
+            isize,
+        },
+        total as u64,
+    )))
+}
+
+fn inflate_block(d: &mut Decompressor, src: &[u8], dst: &mut [u8], crc: u32) -> io::Result<()> {
+    match d.deflate_decompress(src, dst) {
+        Ok(n) if n == dst.len() => {}
+        _ => return Err(bad("BGZF block failed to decompress (corrupt file?)")),
+    }
+    if libdeflater::crc32(dst) != crc {
+        return Err(bad("BGZF block CRC mismatch (corrupt file?)"));
+    }
+    Ok(())
+}
+
+struct Job {
+    seq: u64,
+    data: Vec<u8>,
+    blocks: Vec<BlockInfo>,
+}
+
+type Chunk = io::Result<(Vec<u8>, usize)>;
+
+/// Parallel, order-preserving BGZF decompressor.
+pub struct ParReader {
+    rx: Receiver<(u64, Chunk)>,
+    pending: BTreeMap<u64, Chunk>,
+    next: u64,
+    cur: Vec<u8>,
+    cur_len: usize,
+    cur_pos: usize,
+    pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    done: bool,
+}
+
+impl ParReader {
+    pub fn new(inner: Box<dyn Read + Send>, threads: usize) -> Self {
+        let threads = threads.max(1);
+        let (job_tx, job_rx) = sync_channel::<Job>(threads * 2);
+        let (res_tx, res_rx) = sync_channel::<(u64, Chunk)>(threads * 4);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        for _ in 0..threads {
+            let job_rx = Arc::clone(&job_rx);
+            let res_tx = res_tx.clone();
+            let pool = Arc::clone(&pool);
+            thread::spawn(move || {
+                let mut d = Decompressor::new();
+                loop {
+                    let job = { job_rx.lock().unwrap().recv() };
+                    let Ok(job) = job else { break };
+                    let total: usize = job.blocks.iter().map(|b| b.isize as usize).sum();
+                    let mut out = pool.lock().unwrap().pop().unwrap_or_default();
+                    if out.len() < total {
+                        out.resize(total, 0);
+                    }
+                    let mut o = 0;
+                    let mut res = Ok(());
+                    for b in &job.blocks {
+                        let n = b.isize as usize;
+                        let src = &job.data[b.start..b.start + b.clen];
+                        if let Err(e) = inflate_block(&mut d, src, &mut out[o..o + n], b.crc) {
+                            res = Err(e);
+                            break;
+                        }
+                        o += n;
+                    }
+                    let msg = res.map(|_| (out, total));
+                    if res_tx.send((job.seq, msg)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        // producer: splits the compressed stream into jobs of whole blocks
+        thread::spawn(move || {
+            let mut r = BufReader::with_capacity(1 << 20, inner);
+            let mut seq = 0u64;
+            let mut last_empty = false;
+            loop {
+                let mut data = Vec::with_capacity(BLOCKS_PER_JOB * 24 * 1024);
+                let mut blocks = Vec::with_capacity(BLOCKS_PER_JOB);
+                let mut eof = false;
+                while blocks.len() < BLOCKS_PER_JOB {
+                    match read_block(&mut r, &mut data) {
+                        Ok(Some((b, _))) => {
+                            last_empty = b.isize == 0;
+                            if b.isize > 0 {
+                                blocks.push(b)
+                            }
+                        }
+                        Ok(None) => {
+                            if !last_empty {
+                                // like htslib: data may be cut off at a block boundary
+                                eprintln!(
+                                    "mmft: warning: BGZF input has no end-of-file marker; it may be truncated"
+                                );
+                            }
+                            eof = true;
+                            break;
+                        }
+                        Err(e) => {
+                            if !blocks.is_empty() {
+                                let _ = job_tx.send(Job { seq, data, blocks });
+                                seq += 1;
+                            }
+                            let _ = res_tx.send((seq, Err(e)));
+                            return;
+                        }
+                    }
+                }
+                if !blocks.is_empty() {
+                    if job_tx.send(Job { seq, data, blocks }).is_err() {
+                        return;
+                    }
+                    seq += 1;
+                }
+                if eof {
+                    return;
+                }
+            }
+        });
+
+        ParReader {
+            rx: res_rx,
+            pending: BTreeMap::new(),
+            next: 0,
+            cur: Vec::new(),
+            cur_len: 0,
+            cur_pos: 0,
+            pool,
+            done: false,
+        }
+    }
+}
+
+impl Read for ParReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        while self.cur_pos == self.cur_len {
+            if self.done {
+                return Ok(0);
+            }
+            if self.cur.capacity() > 0 {
+                let buf = std::mem::take(&mut self.cur);
+                self.pool.lock().unwrap().push(buf);
+            }
+            let item = loop {
+                if let Some(x) = self.pending.remove(&self.next) {
+                    break Some(x);
+                }
+                match self.rx.recv() {
+                    Ok((seq, r)) => {
+                        self.pending.insert(seq, r);
+                    }
+                    Err(_) => break None,
+                }
+            };
+            match item {
+                None => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                Some(Err(e)) => {
+                    self.done = true;
+                    return Err(e);
+                }
+                Some(Ok((buf, len))) => {
+                    self.next += 1;
+                    self.cur = buf;
+                    self.cur_len = len;
+                    self.cur_pos = 0;
+                }
+            }
+        }
+        let n = out.len().min(self.cur_len - self.cur_pos);
+        out[..n].copy_from_slice(&self.cur[self.cur_pos..self.cur_pos + n]);
+        self.cur_pos += n;
+        Ok(n)
+    }
+}
+
+/// Lists every block of a BGZF file as (compressed offset, uncompressed
+/// offset), for writing a `.gzi`. Only headers are parsed; nothing is inflated.
+pub fn scan_blocks(path: &Path) -> io::Result<Vec<(u64, u64)>> {
+    let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
+    let mut out = Vec::new();
+    let (mut coff, mut uoff) = (0u64, 0u64);
+    let mut scratch = Vec::with_capacity(65536);
+    loop {
+        scratch.clear();
+        match read_block(&mut r, &mut scratch)? {
+            None => break,
+            Some((b, csize)) => {
+                // like htslib, empty blocks (the EOF marker) get no entry
+                if b.isize > 0 {
+                    out.push((coff, uoff));
+                }
+                coff += csize;
+                uoff += b.isize as u64;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Writes a `.gzi` index in htslib's format: a little-endian u64 count, then
+/// (compressed, uncompressed) u64 offset pairs for every block but the first.
+pub fn write_gzi<W: Write>(w: &mut W, blocks: &[(u64, u64)]) -> io::Result<()> {
+    let entries: Vec<&(u64, u64)> = blocks.iter().filter(|b| **b != (0, 0)).collect();
+    w.write_all(&(entries.len() as u64).to_le_bytes())?;
+    for (c, u) in entries {
+        w.write_all(&c.to_le_bytes())?;
+        w.write_all(&u.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn read_gzi(path: &Path) -> io::Result<Vec<(u64, u64)>> {
+    let mut raw = Vec::new();
+    File::open(path)?.read_to_end(&mut raw)?;
+    if raw.len() < 8 {
+        return Err(bad(format!("{}: truncated .gzi", path.display())));
+    }
+    let n = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+    if raw.len() != 8 + n * 16 {
+        return Err(bad(format!("{}: malformed .gzi", path.display())));
+    }
+    let mut out = Vec::with_capacity(n + 1);
+    out.push((0, 0));
+    for i in 0..n {
+        let o = 8 + i * 16;
+        let c = u64::from_le_bytes(raw[o..o + 8].try_into().unwrap());
+        let u = u64::from_le_bytes(raw[o + 8..o + 16].try_into().unwrap());
+        out.push((c, u));
+    }
+    Ok(out)
+}
+
+/// Random access into a BGZF file through its `.gzi` block index. Keeps the
+/// most recently inflated block, so sorted or nearby queries stay cheap.
+pub struct RandomReader {
+    file: BufReader<File>,
+    gzi: Vec<(u64, u64)>,
+    d: Decompressor,
+    cdata: Vec<u8>,
+    /// (block's compressed offset, its uncompressed offset, block size, data)
+    cache: Option<(u64, u64, u64, Vec<u8>)>,
+}
+
+impl RandomReader {
+    pub fn open(path: &Path, gzi: Vec<(u64, u64)>) -> io::Result<Self> {
+        Ok(RandomReader {
+            file: BufReader::with_capacity(1 << 16, File::open(path)?),
+            gzi,
+            d: Decompressor::new(),
+            cdata: Vec::with_capacity(65536),
+            cache: None,
+        })
+    }
+
+    /// Loads the block at compressed offset `coff` (uncompressed offset `uoff`).
+    fn load(&mut self, coff: u64, uoff: u64) -> io::Result<()> {
+        if matches!(&self.cache, Some((c, ..)) if *c == coff) {
+            return Ok(());
+        }
+        self.file.seek(SeekFrom::Start(coff))?;
+        self.cdata.clear();
+        let (b, csize) = read_block(&mut self.file, &mut self.cdata)?
+            .ok_or_else(|| bad("read past the end of the BGZF data (stale .fai/.gzi?)"))?;
+        let mut buf = match self.cache.take() {
+            Some((.., v)) => v,
+            None => Vec::new(),
+        };
+        buf.resize(b.isize as usize, 0);
+        inflate_block(&mut self.d, &self.cdata[..b.clen], &mut buf, b.crc)?;
+        self.cache = Some((coff, uoff, csize, buf));
+        Ok(())
+    }
+
+    /// Appends `len` uncompressed bytes starting at uncompressed offset `off`.
+    pub fn read_at(&mut self, off: u64, len: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        let i = self.gzi.partition_point(|e| e.1 <= off).saturating_sub(1);
+        let (mut coff, mut uoff) = self.gzi[i];
+        // the cached block may be a better (later) starting point
+        if let Some((c, u, _, data)) = &self.cache {
+            if *u <= off && off < *u + data.len() as u64 {
+                coff = *c;
+                uoff = *u;
+            }
+        }
+        let mut need = len;
+        let mut pos = off;
+        while need > 0 {
+            self.load(coff, uoff)?;
+            let (_, _, csize, data) = self.cache.as_ref().unwrap();
+            let blen = data.len() as u64;
+            if pos < uoff + blen {
+                let s = (pos - uoff) as usize;
+                let n = need.min(data.len() - s);
+                out.extend_from_slice(&data[s..s + n]);
+                need -= n;
+                pos += n as u64;
+            }
+            // empty blocks (EOF markers, also found mid-file in concatenated
+            // BGZF) are skipped; reading past the real end fails in `load`
+            coff += csize;
+            uoff += blen;
+        }
+        Ok(())
+    }
+}
+
+/// Parallel BGZF compressor. Bytes written are cut into 0xff00-byte blocks,
+/// compressed by worker threads and written in order by a writer thread.
+pub struct ParWriter {
+    buf: Vec<u8>,
+    seq: u64,
+    tx: Option<SyncSender<(u64, Vec<u8>)>>,
+    writer: Option<JoinHandle<io::Result<()>>>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ParWriter {
+    pub fn new(inner: Box<dyn Write + Send>, threads: usize, level: i32) -> Self {
+        let threads = threads.max(1);
+        let lvl = CompressionLvl::new(level).unwrap_or_default();
+        let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
+        let rx = Arc::new(Mutex::new(rx));
+        let (out_tx, out_rx) = sync_channel::<(u64, io::Result<Vec<u8>>)>(threads * 4);
+        let mut workers = Vec::new();
+        for _ in 0..threads {
+            let rx = Arc::clone(&rx);
+            let out_tx = out_tx.clone();
+            workers.push(thread::spawn(move || {
+                let mut c = Compressor::new(lvl);
+                loop {
+                    let job = { rx.lock().unwrap().recv() };
+                    let Ok((seq, raw)) = job else { break };
+                    let mut out = Vec::with_capacity(raw.len() / 3 + 1024);
+                    let mut res = Ok(());
+                    for chunk in raw.chunks(BLOCK_DATA) {
+                        if let Err(e) = compress_block(&mut c, chunk, &mut out) {
+                            res = Err(e);
+                            break;
+                        }
+                    }
+                    if out_tx.send((seq, res.map(|_| out))).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(out_tx);
+        let writer = thread::spawn(move || -> io::Result<()> {
+            let mut inner = inner;
+            let mut pending = BTreeMap::new();
+            let mut next = 0u64;
+            while let Ok((seq, r)) = out_rx.recv() {
+                pending.insert(seq, r);
+                while let Some(r) = pending.remove(&next) {
+                    inner.write_all(&r?)?;
+                    next += 1;
+                }
+            }
+            inner.write_all(&EOF_BLOCK)?;
+            inner.flush()
+        });
+        ParWriter {
+            buf: Vec::with_capacity(BLOCK_DATA * BLOCKS_PER_JOB),
+            seq: 0,
+            tx: Some(tx),
+            writer: Some(writer),
+            workers,
+        }
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let raw = std::mem::replace(
+            &mut self.buf,
+            Vec::with_capacity(BLOCK_DATA * BLOCKS_PER_JOB),
+        );
+        let tx = self.tx.as_ref().unwrap();
+        if tx.send((self.seq, raw)).is_err() {
+            return self.finish_err();
+        }
+        self.seq += 1;
+        Ok(())
+    }
+
+    fn finish_err(&mut self) -> io::Result<()> {
+        self.tx = None;
+        match self.writer.take().map(|w| w.join()) {
+            Some(Ok(Err(e))) => Err(e),
+            _ => Err(io::Error::other("BGZF writer thread failed")),
+        }
+    }
+
+    /// Flushes everything, writes the EOF marker and waits for the writer.
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.send()?;
+        self.tx = None;
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+        match self.writer.take() {
+            Some(w) => w
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("BGZF writer thread panicked"))),
+            None => Ok(()),
+        }
+    }
+}
+
+fn compress_block(c: &mut Compressor, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let bound = c.deflate_compress_bound(raw.len());
+    let start = out.len();
+    out.resize(start + 18 + bound + 8, 0);
+    let n = c
+        .deflate_compress(raw, &mut out[start + 18..start + 18 + bound])
+        .map_err(|_| io::Error::other("deflate failed"))?;
+    let total = 18 + n + 8;
+    if total > 65536 {
+        return Err(io::Error::other("BGZF block overflow"));
+    }
+    let hdr: [u8; 18] = [
+        0x1f,
+        0x8b,
+        8,
+        4,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0xff,
+        6,
+        0,
+        b'B',
+        b'C',
+        2,
+        0,
+        ((total - 1) & 0xff) as u8,
+        ((total - 1) >> 8) as u8,
+    ];
+    out[start..start + 18].copy_from_slice(&hdr);
+    let f = start + 18 + n;
+    out[f..f + 4].copy_from_slice(&libdeflater::crc32(raw).to_le_bytes());
+    out[f + 4..f + 8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.truncate(f + 8);
+    Ok(())
+}
+
+impl Write for ParWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let cap = BLOCK_DATA * BLOCKS_PER_JOB;
+        let room = cap - self.buf.len();
+        let n = data.len().min(room);
+        self.buf.extend_from_slice(&data[..n]);
+        if self.buf.len() == cap {
+            self.send()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}

@@ -1,0 +1,342 @@
+//! End-to-end tests: run the built binary on small inputs.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const FA: &str = ">s1 first seq\nACGTACGTNNNNacgtac\nGG\n>s2\nTTTTGGGGCCCCAAAA\n>s3 third\nATGGCCTAA\n>s1dup dup of s1\nACGTACGTNNNNacgtacGG\n";
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("mmft-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn fixture(name: &str) -> (PathBuf, PathBuf) {
+    let d = dir(name);
+    let f = d.join("t.fa");
+    fs::write(&f, FA).unwrap();
+    (d, f)
+}
+
+fn run(args: &[&str]) -> (String, String, bool) {
+    run_stdin(args, None)
+}
+
+fn run_stdin(args: &[&str], input: Option<&[u8]>) -> (String, String, bool) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mmft"));
+    c.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        if let Some(i) = input {
+            stdin.write_all(i).unwrap();
+        }
+    }
+    let o = child.wait_with_output().unwrap();
+    (
+        String::from_utf8(o.stdout).unwrap(),
+        String::from_utf8(o.stderr).unwrap(),
+        o.status.success(),
+    )
+}
+
+fn ok(args: &[&str]) -> String {
+    let (out, err, success) = run(args);
+    assert!(success, "mmft {:?} failed: {err}", args);
+    out
+}
+
+fn p(x: &Path) -> &str {
+    x.to_str().unwrap()
+}
+
+#[test]
+fn lengths_names_counts() {
+    let (_d, f) = fixture("len");
+    assert_eq!(ok(&["len", p(&f)]), "s1\t20\ns2\t16\ns3\t9\ns1dup\t20\n");
+    assert_eq!(ok(&["names", p(&f)]), "s1\ns2\ns3\ns1dup\n");
+    assert!(ok(&["names", "-f", p(&f)]).starts_with("s1 first seq\n"));
+    assert_eq!(ok(&["num", p(&f)]), format!("{}\t4\t65\n", p(&f)));
+    assert_eq!(ok(&["n50", p(&f)]), format!("{}\t20\n", p(&f)));
+    // several files: file column added
+    let two = ok(&["len", p(&f), p(&f)]);
+    assert!(two.starts_with(&format!("{}\ts1\t20\n", p(&f))));
+}
+
+#[test]
+fn stdin_and_gzip_inputs() {
+    let (d, f) = fixture("gz");
+    let (out, _, success) = run_stdin(&["len"], Some(FA.as_bytes()));
+    assert!(success);
+    assert_eq!(out, "s1\t20\ns2\t16\ns3\t9\ns1dup\t20\n");
+    // plain gzip via flate2
+    let gz = d.join("t.fa.gz");
+    let mut e = flate_like_gzip(FA.as_bytes());
+    fs::write(&gz, &mut e).unwrap();
+    assert_eq!(ok(&["len", p(&gz)]), ok(&["len", p(&f)]));
+    // BGZF written by mmft itself, then read back and indexed
+    let bg = d.join("bg.fa.gz");
+    ok(&["seq", "-o", p(&bg), p(&f)]);
+    assert_eq!(ok(&["len", "--no-index", p(&bg)]), ok(&["len", p(&f)]));
+    ok(&["faidx", p(&bg)]);
+    assert!(d.join("bg.fa.gz.gzi").exists());
+    assert_eq!(
+        ok(&["extract", p(&bg), "s1:3-6", "s3"]),
+        ">s1:3-6\nGTAC\n>s3\nATGGCCTAA\n"
+    );
+}
+
+/// Minimal gzip writer (stored blocks) so the test needs no extra crates.
+fn flate_like_gzip(data: &[u8]) -> Vec<u8> {
+    let mut v = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    for (i, chunk) in data.chunks(65535).enumerate() {
+        let last = (i + 1) * 65535 >= data.len();
+        v.push(last as u8);
+        let n = chunk.len() as u16;
+        v.extend_from_slice(&n.to_le_bytes());
+        v.extend_from_slice(&(!n).to_le_bytes());
+        v.extend_from_slice(chunk);
+    }
+    v.extend_from_slice(&crc32(data).to_le_bytes());
+    v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    v
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0xedb88320
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+#[test]
+fn stats_and_composition() {
+    let (_d, f) = fixture("stats");
+    let s = ok(&["stats", p(&f)]);
+    let lines: Vec<&str> = s.lines().collect();
+    assert!(lines[0].starts_with("file\tn_seqs\ttotal_bp\tgc_pct"));
+    let cols: Vec<&str> = lines[1].split('\t').collect();
+    assert_eq!(&cols[1..3], &["4", "65"]);
+    assert_eq!(cols[13], "8"); // contig N50 over 16, 9, 8, 8, 8, 8
+    assert_eq!(cols[15], "2"); // gaps
+    assert_eq!(ok(&["gaps", p(&f)]), "s1\t8\t12\t4\ns1dup\t8\t12\t4\n");
+    assert!(ok(&["gc", p(&f)]).starts_with("s1\t0.5625\n"));
+    assert!(ok(&["comp", p(&f)]).contains("s1\t20\t4\t4\t5\t3\t4\t0\t56.25\t30.00\n"));
+}
+
+#[test]
+fn extract_modes_agree() {
+    let (d, f) = fixture("extract");
+    let want = ">s2:2-5\nTTTG\n>s1\nACGTACGTNNNNacgtac\nGG\n";
+    assert_eq!(ok(&["extract", p(&f), "s2:2-5", "s1"]), want);
+    ok(&["faidx", p(&f)]);
+    assert_eq!(
+        fs::read_to_string(d.join("t.fa.fai")).unwrap(),
+        "s1\t20\t14\t18\t19\ns2\t16\t40\t16\t17\ns3\t9\t67\t9\t10\ns1dup\t20\t94\t20\t21\n"
+    );
+    // indexed: same answer, width from the index
+    assert_eq!(ok(&["extract", p(&f), "s2:2-5", "s1"]), want);
+    assert_eq!(ok(&["faidx", p(&f), "s2:2-5", "s1"]), want);
+    assert_eq!(ok(&["extract", "--rc", p(&f), "s3"]), ">s3/rc\nTTAGGCCAT\n");
+    let bed = d.join("r.bed");
+    fs::write(&bed, "s2\t0\t4\tfirst4\t0\t-\n").unwrap();
+    assert_eq!(
+        ok(&["extract", "-N", "-b", p(&bed), p(&f)]),
+        ">first4/rc\nAAAA\n"
+    );
+    assert_eq!(
+        ok(&["extract", "-r", "1-2", "-w", "0", p(&f)])
+            .lines()
+            .count(),
+        8
+    );
+    let (_, err, success) = run(&["extract", p(&f), "nope"]);
+    assert!(!success && err.contains("nope"));
+}
+
+#[test]
+fn selection() {
+    let (d, f) = fixture("grep");
+    assert_eq!(ok(&["grep", "-p", "s3", p(&f)]), ">s3 third\nATGGCCTAA\n");
+    assert_eq!(ok(&["grep", "-c", "-r", "^s1", p(&f)]), "2\n");
+    assert_eq!(
+        ok(&["grep", "-v", "-r", "s1", p(&f)]).matches('>').count(),
+        2
+    );
+    let ids = d.join("ids");
+    fs::write(&ids, ">s2 x\ns3\n").unwrap();
+    assert_eq!(
+        ok(&["filter", "-f", p(&ids), p(&f)]).matches('>').count(),
+        2
+    );
+    assert_eq!(
+        ok(&["regex", "-r", "third", p(&f)]),
+        ">s3 third\nATGGCCTAA\n"
+    );
+    assert_eq!(
+        ok(&["head", "-n", "1", "-w", "0", p(&f)]),
+        ">s1 first seq\nACGTACGTNNNNacgtacGG\n"
+    );
+}
+
+#[test]
+fn transforms() {
+    let (_d, f) = fixture("seq");
+    assert_eq!(
+        ok(&["seq", "-m", "17", "-i", "-w", "0", p(&f)]),
+        ">s1\nACGTACGTNNNNacgtacGG\n>s1dup\nACGTACGTNNNNacgtacGG\n"
+    );
+    // reverse complement keeps the input's line width (18)
+    assert!(ok(&["reverse", p(&f)]).starts_with(">s1 first seq\nCCgtacgtNNNNACGTAC\nGT\n"));
+    assert!(ok(&["seq", "-u", p(&f)]).contains("NNNNACGTAC\nGG\n"));
+    assert!(ok(&["translate", "-x", p(&f)]).contains(">s3 third\nMA\n"));
+    assert!(ok(&["translate", "-f", "6", p(&f)]).contains(">s3_frame=-1 third\nLGH\n"));
+    assert!(ok(&["trans", p(&f)]).contains("_frame=-3"));
+    assert!(ok(&["rename", "-N", "-p", "c", "-i", p(&f)]).starts_with(">c1\nACGT"));
+    assert!(ok(&["min", p(&f)]).contains(">s2\nAAAATTTTGGGGCCCC\n"));
+}
+
+#[test]
+fn reorder_and_split() {
+    let (d, f) = fixture("reorder");
+    let sorted = ok(&["sort", p(&f)]);
+    let ids: Vec<&str> = sorted.lines().filter(|l| l.starts_with('>')).collect();
+    assert_eq!(
+        ids,
+        vec![">s1 first seq", ">s1dup dup of s1", ">s2", ">s3 third"]
+    );
+    let (out, err, success) = run(&["dedup", p(&f)]);
+    assert!(success && err.contains("dropped 1"));
+    assert_eq!(out.matches('>').count(), 3);
+    let m = ok(&["merge", "-p", "2", "-w", "0", p(&f)]);
+    assert_eq!(m.lines().nth(1).unwrap().len(), 20 + 16 + 9 + 20 + 3 * 2);
+    let a = ok(&["sample", "-n", "2", p(&f)]);
+    assert_eq!(
+        a,
+        ok(&["sample", "-n", "2", p(&f)]),
+        "seeded sampling is reproducible"
+    );
+    assert_eq!(a.matches('>').count(), 2);
+    let out = d.join("chunks");
+    let (_, err, success) = run(&["split", "-n", "3", "-d", p(&out), p(&f)]);
+    assert!(success, "{err}");
+    assert!(out.join("t_chunk_0.fa").exists() && out.join("t_chunk_1.fa").exists());
+    let (_, _, success) = run(&["split", "-i", "-z", "-d", p(&out), p(&f)]);
+    assert!(success && out.join("s3.fa.gz").exists());
+}
+
+#[test]
+fn motifs() {
+    let (_d, f) = fixture("motif");
+    let l = ok(&["locate", "-p", "TTTTG", p(&f)]);
+    assert_eq!(l, "s2\t0\t5\tTTTTG\t.\t+\ns2\t11\t16\tTTTTG\t.\t-\n");
+    let c = ok(&["locate", "-c", "-p", "CAAAA", p(&f)]);
+    assert!(c.contains("s2\tCAAAA\t2\n")); // + at 11, and TTTTG on -
+    let minus = ok(&["locate", "-p", "TTTTG", "-s", "-", p(&f)]);
+    assert_eq!(minus, "s2\t11\t16\tTTTTG\t.\t-\n");
+    assert!(ok(&["skew", "-w", "5", p(&f)]).lines().count() > 4);
+    assert!(ok(&[
+        "telomere",
+        "-m",
+        "ACGT",
+        "-w",
+        "8",
+        "--min-repeats",
+        "1",
+        p(&f)
+    ])
+    .contains("s1\tACGT\t2\tACGT\t1\n"));
+}
+
+#[test]
+fn fastq_input() {
+    let d = dir("fq");
+    let fq = d.join("r.fq");
+    fs::write(&fq, "@r1 x\nACGTN\n+\nIIIII\n@r2\nGG\n+\nII\n").unwrap();
+    assert_eq!(ok(&["len", p(&fq)]), "r1\t5\nr2\t2\n");
+    assert_eq!(ok(&["seq", p(&fq)]), ">r1 x\nACGTN\n>r2\nGG\n");
+}
+
+#[test]
+fn bad_input_is_an_error() {
+    let d = dir("bad");
+    let f = d.join("x.txt");
+    fs::write(&f, "hello\n").unwrap();
+    let (_, err, success) = run(&["len", p(&f)]);
+    assert!(!success && err.contains("does not look like FASTA"));
+}
+
+#[test]
+fn review_regressions() {
+    let d = dir("regress");
+    // seq -g: length filters apply after gaps are removed
+    let aln = d.join("aln.fa");
+    fs::write(&aln, ">a\nAC--GT--\n>b\nACGTAC\n").unwrap();
+    assert_eq!(ok(&["seq", "-g", "-m", "6", p(&aln)]), ">b\nACGTAC\n");
+    // NAME:POS that is also a full name: refuse on both paths, like samtools
+    let amb = d.join("amb.fa");
+    fs::write(&amb, ">a\nACGTAC\n>a:2\nTTTTTT\n").unwrap();
+    let (_, err, success) = run(&["extract", p(&amb), "a:2"]);
+    assert!(!success && err.contains("ambiguous"), "{err}");
+    assert_eq!(ok(&["extract", p(&amb), "{a:2}"]), ">a:2\nTTTTTT\n");
+    assert_eq!(ok(&["extract", p(&amb), "{a}:2-3"]), ">a:2-3\nCG\n");
+    ok(&["faidx", p(&amb)]);
+    let (_, err, success) = run(&["extract", p(&amb), "a:2"]);
+    assert!(!success && err.contains("ambiguous"), "{err}");
+    // split -i never overwrites a renamed file
+    let dup = d.join("dup.fa");
+    fs::write(&dup, ">a\nA\n>a\nC\n>a_1\nG\n").unwrap();
+    let out = d.join("split");
+    ok(&["split", "-i", "-d", p(&out), p(&dup)]);
+    let n = fs::read_dir(&out).unwrap().count();
+    assert_eq!(n, 3);
+    // '>' inside a sequence line is not a header
+    let gt = d.join("gt.fa");
+    fs::write(&gt, ">a\nAC>GT\nTT\n").unwrap();
+    assert_eq!(ok(&["len", p(&gt)]), "a\t7\n");
+    // a FASTQ index (samtools fqidx, 6 columns) is ignored
+    let fq = d.join("q.fq");
+    fs::write(&fq, "@r1\nACGT\n+\nIIII\n").unwrap();
+    fs::write(d.join("q.fq.fai"), "r1\t4\t4\t4\t5\t14\n").unwrap();
+    assert_eq!(ok(&["len", p(&fq)]), "r1\t4\n");
+    // truncated FASTQ is an error, not a panic
+    let tq = d.join("t.fq");
+    fs::write(&tq, "@a\nACGT\n+").unwrap();
+    let (_, err, success) = run(&["seq", p(&tq)]);
+    assert!(!success && err.contains("truncated"), "{err}");
+    // concatenated BGZF (EOF marker mid-file) works with random access
+    let (a, b) = (d.join("a.fa.gz"), d.join("b.fa.gz"));
+    let fa1 = d.join("1.fa");
+    let fa2 = d.join("2.fa");
+    fs::write(&fa1, ">x\nACGTACGTAC\n").unwrap();
+    fs::write(&fa2, ">y\nTTTTGGGG\n").unwrap();
+    ok(&["seq", "-o", p(&a), p(&fa1)]);
+    ok(&["seq", "-o", p(&b), p(&fa2)]);
+    let cat = d.join("cat.fa.gz");
+    let mut bytes = fs::read(&a).unwrap();
+    bytes.extend(fs::read(&b).unwrap());
+    fs::write(&cat, bytes).unwrap();
+    ok(&["faidx", p(&cat)]);
+    assert_eq!(ok(&["extract", p(&cat), "y:2-4"]), ">y:2-4\nTTT\n");
+    // BED strand '-' plus --rc: every region reverse-complemented
+    let bed = d.join("r.bed");
+    fs::write(&bed, "x\t0\t4\t.\t0\t-\nx\t0\t4\t.\t0\t+\n").unwrap();
+    assert_eq!(
+        ok(&["extract", "--rc", "-b", p(&bed), p(&fa1)]),
+        ">x:1-4/rc\nACGT\n>x:1-4/rc\nACGT\n"
+    );
+}

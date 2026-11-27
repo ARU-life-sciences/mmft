@@ -1,47 +1,161 @@
-# My (Max's?) Minimal Fasta Toolkit
+# mmft: a minimal, fast FASTA toolkit
 
-Minimal, simple fasta tools.
+`mmft` does the everyday FASTA jobs — lengths, assembly stats, pulling out
+regions or records, renaming, translating — as one small static binary that is
+usually limited by how fast the disk can deliver bytes.
 
-Each program is self-contained in the `./src/fasta` directory, and follows similar boilerplate code, related to file handling. So if you feel like contributing and/or adding your own subcommand, please do.
+- Reads FASTA (and 4-line FASTQ) from files or stdin, **plain, gzip or BGZF**,
+  detected from the bytes rather than the file name.
+- BGZF (what `bgzip` and ToL/INSDC releases use) is **decompressed on several
+  threads** with libdeflate.
+- Uses **`.fai`/`.gzi` indexes** when they exist and are fresh: `len`/`names`/
+  `num`/`n50` read only the index, and `extract` seeks straight to the bytes it
+  needs, even inside a `.fa.gz`.
+- Writes **BGZF** when the output name ends in `.gz`, so output can be indexed
+  with `mmft faidx` or `samtools faidx`.
+- Output is tab-separated (or BED); `| head` is not an error.
 
-## Usage
+## Install
 
-Typing `mmft` (shows subcommands) or `mmft <subcommand> -h` (shows specific subcommand) will show the usage of the tool in question.
+```sh
+cargo install --path .
+```
 
-Commands are added only as and when I need them. If you like what you see, please feel free to contribute a PR with your favourite subcommand.
+## Speed
 
-### Calculations
+600 Mb fish genome (`fMasArm1`, 123 sequences, 80-column lines), page-cached,
+mean of 5 runs, compared with mmft 0.3.2 and seqkit 2.10:
 
-- `mmft len <fasta(s)>` or `cat <fasta(s)> | mmft len`. Calculates lengths of each fasta record.
-- `mmft gc <fasta(s)>` or `cat <fasta(s)> | mmft gc`. Calculates GC content of each fasta record.
-- `mmft n50 <fasta(s)>` or `cat <fasta(s)> | mmft n50`. Calculates n50 of a fasta record (or stream of fasta files combined).
-- `mmft num <fasta(s)>` or `cat <fasta(s)> | mmft num`. Calculates number of sequences, and total number of base pairs in the fasta file input(s).
-- `mmft revcomp <fasta(s)>` or `cat <fasta(s) | mmft revcomp`. Reverse complements each record in the fasta file.
-- `mmft min <fasta(s)>` or `cat <fasta(s) | mmft min`. Minimally lexicographically rotated string returned. Takes into account reverse complement too.
-- `mmft stats <fasta(s)>` or `cat <fasta(s)> | mmft stats`. Per-file assembly statistics in one pass: sequence count, total bp, GC%, N%, min/max length, N50/L50, and auN (area under the Nx curve).
-- `mmft telomere <fasta(s)> (-m <MOTIF>) (-w <WINDOW>)`. Scans the ends of each record for canonical telomere repeat motifs (or a motif you supply), reporting the repeat count found at each end.
-- `mmft skew <fasta(s)> (-w <WINDOW>)`. Calculates GC skew, `(G-C)/(G+C)`, per window along each sequence, along with its cumulative sum (useful for spotting origins/termini of replication in circular genomes).
+| task | mmft 0.4 | mmft 0.3.2 | seqkit |
+|---|---:|---:|---:|
+| lengths, plain FASTA | 0.21 s | 0.96 s | 0.72 s (`fx2tab -nl`) |
+| assembly stats, plain FASTA | 0.25 s | 4.2 s | 4.1 s (`stats -a`) |
+| GC per record | 0.26 s | 4.1 s | |
+| reverse complement | 0.51 s | 1.56 s | 2.45 s (`seq -rp`) |
+| regex on headers | 0.14 s | 0.94 s | |
+| stats, BGZF `.fa.gz`, 4 threads | 0.25 s | no gzip | 8.9 s (`stats -a -j 4`) |
+| decompress BGZF, 1 / 8 threads | 0.81 / 0.15 s | | `zcat`: 4.3 s |
+| build `.fai` + `.gzi` for BGZF | 0.29 s | | `samtools faidx`: 2.5 s |
 
-### File manipulations
+On a 14 Gb genome stored as a 4.5 GB BGZF release on Lustre (`dmAdoAnnu1`),
+`mmft -j 8 stats` takes 4.9 s using 118 MB of memory. With its index,
+`mmft len` takes 0.05 s and extracting 1 Mb from the middle takes 0.1 s.
 
-- `mmft regex -r "<regex>" <fasta(s)>` or `cat <fasta> | mmft regex -r "<regex>"`. Extracts fasta records from one or multiple fasta files with headers matching the regex. 
-- `mmft extract -r 1-100 <fasta(s)>` or `cat <fasta> | mmft extract -r 1-100`. Extracts first 100 nucleotides from each fasta record. You can of course choose any range, using a dash to separate the numbers.
-- `mmft filter -f <file> <fasta(s)>`. Supply a text file of one ID per line and filter will extract the corresponding fasta records.
-- `mmft merge <fastas>`. Will merge multiple fasta files together into the same record.
-- `mmft sample <fasta(s)> -n <N>`. Will randomly sample a fasta file (or stream of fasta files) to a specified number of records.
-- `mmft split (-d <DIR>) -n <N> <fasta(s)>`. Splits fasta into equal chunks with the last chunk the remainder if record number not perfectly divisible by chunk number. 
+Where the speed comes from:
 
-Careful when piping into `mmft` as fasta files are not treated separately, they are treated as a continuum of fasta records. Hence, while `mmft n50 1.fasta 2.fasta` shows the n50 of each fasta file separately, `cat *.fasta | mmft n50` will calculate the n50 of both files combined. `mmft sample` and `mmft split` don't support piping at all (they need to be able to seek/reopen the input file), and `mmft filter` reads its ID list fully into memory before filtering.
+- The parser finds records with SIMD `memchr` and hands out slices of its
+  buffer rather than copying records. Uncompressed files are memory-mapped,
+  and pages already read are released, so memory stays small.
+- Base counting (GC, N, soft-masking, line breaks) uses byte-lane loops that
+  compile to AVX2 where the CPU has it. Reverse complement is a hand-written
+  AVX2 shuffle.
+- BGZF blocks are inflated on a pool of threads and reassembled in order.
+- Output bypasses Rust's line-buffered stdout.
 
-All printed to STDOUT.
+## Commands
 
-## TODO's
+`mmft <command> -h` gives a command's options and examples.
 
-I'll add stuff as and when I have time, or they are of use. Maybe:
+| command | what it does |
+|---|---|
+| **Reports** | |
+| `len` | ID and length of every sequence (from the `.fai` if fresh) |
+| `names` | IDs, or full headers with `-f` |
+| `num` (`count`) | records and total bases per file |
+| `n50` | N50 per file |
+| `stats` | per file: count, total, GC%, N%, min/max, N50/L50, auN, N90/L90, contig count/N50/L50 (split at N runs, `-g`), gap count, soft-masked %; `-T` for one metric per line |
+| `gc` | GC fraction per record |
+| `comp` | per record: length, A C G T N other, GC%, soft-masked % |
+| `gaps` | N runs as BED (`-m` minimum length) |
+| `locate` | motif hits as BED6, both strands, IUPAC codes, overlapping; `-c` counts |
+| `telomere` | telomeric repeat counts at each end (known motifs or `-m`) |
+| `skew` | GC skew and cumulative skew in windows |
+| **Records** | |
+| `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc` |
+| `faidx` (`index`) | write a samtools-compatible `.fai` (+ `.gzi` for BGZF); with regions, extract them |
+| `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
+| `filter`, `regex` | shorthands for `grep -f` and `grep -r` |
+| `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`) |
+| `reverse` (`revcomp`, `rc`) | reverse-complement (IUPAC aware) |
+| `translate` | any frames (`-f 1,-1` or `-f 6`), NCBI genetic codes (`-T 5`; `--list-tables`), ambiguous codons resolved where possible (GCN → A), `-x` drops a final stop |
+| `head` | first N records |
+| `rename` | two-column map (`-m`), prefix (`-p`), numbering (`-N`), drop descriptions (`-i`) |
+| `sample` | `-n` records, `-p` fraction or `-s` total bases; seeded and reproducible |
+| `sort` | longest first, or by name in natural order (`-n`), `-r` reverses |
+| `dedup` | drop repeated sequences (case-insensitive; `-b` both strands) or IDs (`-n`) |
+| `merge` | concatenate all records into one, `-p` Ns between them, `-t` prints where each starts |
+| `split` | files of `-n` records, `-p` equal parts, or one per record (`-i`); `-z` writes BGZF |
+| `min` | rotate circular sequences to the minimal rotation over both strands |
 
-- Single/multiline fasta exchange.
-- Simple pattern matching, returning positions.
-- Potential ORFs
-- Any kmer stuff?
-- Testing
-- Better documentation
+Options shared by every command:
+
+- `-j N` sets the number of threads for BGZF. By default it is
+  `$LSB_DJOB_NUMPROC` inside an LSF job, else up to 4.
+- `-o FILE` writes there instead of stdout; a name ending `.gz` or `.bgz`
+  gives BGZF.
+- `--no-index` ignores `.fai`/`.gzi` files.
+
+## Conventions
+
+- **IDs** are the header up to the first space or tab.
+- **Region coordinates** are 1-based and inclusive (`chr1:1-1000`, commas
+  allowed). A name containing `:` can be written `{NAME}` or
+  `{NAME}:START-END`, and a region that could mean two sequences is an
+  error, as in samtools. **BED** input and output is 0-based, half-open.
+- **Line width:** records copied through unchanged keep their original lines.
+  Changed or extracted sequences keep the input's line width, or the index's,
+  unless `-w` is given.
+- **File column:** per-record tables (`len`, `names`, `gc`, `comp`) gain a
+  leading file column when several files are given, or with `-H`. Per-file
+  tables always have one. Stdin is labelled `-`.
+- **GC%** is (G+C)/(A+C+G+T), so Ns don't pull it down. seqkit divides by the
+  full length instead.
+- An index is used only if it is at least as new as the FASTA. A stale one
+  gives a warning and is ignored, and so does a FASTQ index. Like samtools,
+  `faidx` leaves empty sequences out of the `.fai`.
+- A `>` only starts a record at the beginning of a line.
+- `grep -p/-f` stops reading a file once every requested ID has been found,
+  because IDs are assumed unique.
+
+## Examples
+
+```sh
+mmft stats asm.fa.gz                          # contiguity, gaps, GC, masking
+mmft len asm.fa.gz | sort -k2,2nr | head -5   # five longest sequences
+mmft extract asm.fa.gz chr1:1-1000 chrM       # regions, fast with .fai/.gzi
+mmft extract -b genes.bed -N genome.fa        # BED regions named by column 4
+mmft grep -f ids.txt -v reads.fq.gz           # drop listed reads (FASTA out)
+mmft seq -m 1000 -i -w 0 asm.fa               # >= 1 kb, bare IDs, one line each
+mmft translate -T 5 -x cds.fa                 # invertebrate mitochondrial code
+mmft locate -p TTAGGG -c asm.fa               # telomere motif counts
+mmft sort -o sorted.fa.gz asm.fa && mmft faidx sorted.fa.gz
+zcat ncbi.fna.gz | mmft seq -o asm.fa.gz      # plain gzip -> indexable BGZF
+```
+
+## Changes in 0.4.0
+
+0.4 is a rewrite with its own parser and I/O; noodles is no longer used. The
+breaking changes are:
+
+- `len` prints `ID, length`, adding a file column only for several files or
+  `-H`. `-e`/`-l` have moved to `mmft seq -m/-M`.
+- `gc` prints `ID, GC fraction` over A+C+G+T. `stats` GC% is over A+C+G+T,
+  and new columns are appended after `auN`.
+- File labels are paths as given, not basenames.
+- `extract` headers are `ID:START-END`. `filter` no longer edits
+  descriptions. `trans` is now `translate -f 6`, with `_frame=N` added to IDs.
+- `sample -s` counts bases and the RNG is seeded (`--seed`, default 11).
+- `reverse` complements IUPAC codes (R↔Y, K↔M, …), and `telomere` matches
+  soft-masked repeats.
+- Sequence output keeps the input's line width.
+
+Fixed along the way:
+
+- `min` could panic on empty sequences.
+- `split` named `.fasta` inputs wrongly.
+- `trans` lost frame labels on records without descriptions.
+- Errors on stdin were silently treated as end of input.
+
+## License
+
+MIT

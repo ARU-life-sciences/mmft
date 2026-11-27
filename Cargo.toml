@@ -1,31 +1,36 @@
 [package]
 name = "mmft"
-version = "0.3.2"
+version = "0.4.0"
 authors = ["Max Brown <max.carter-brown@aru.ac.uk>"]
 edition = "2021"
 license = "MIT"
-description = "A minimal fasta toolkit."
-keywords = ["fasta", "tools"]
+description = "A minimal, fast fasta toolkit."
+keywords = ["fasta", "bioinformatics", "genomics", "tools"]
 categories = ["command-line-utilities", "science"]
-homepage = "https://github.com/tolkit/mmft"
 documentation = "https://github.com/tolkit/mmft"
 repository = "https://github.com/tolkit/mmft"
+rust-version = "1.80"
 
 [dependencies]
-noodles-fasta = "0.46.0"
-atty = "0.2.14"
-thiserror = "2.0.8"
 anyhow = "1.0.94"
-regex = "1.11.1"
-rand = "0.9.0-beta.1"
-clap = { version = "4.5.23", features = ["cargo"] }
-lexical-sort = "0.3.1"
-noodles-core = "0.15.0"
+clap = { version = "4.5.23", features = ["derive", "cargo", "wrap_help"] }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+itoa = "1.0"
+libdeflater = "1.25"
+memchr = "2.7"
+memmap2 = "0.9"
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
+
+[dev-dependencies]
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 
 # The profile that 'cargo dist' will build with
 [profile.dist]
 inherits = "release"
-lto = "thin"
 
 # Config for 'cargo dist'
 [workspace.metadata.dist]
