@@ -25,7 +25,8 @@ case (soft-masked bases match) and reports overlapping hits. IUPAC codes in a pa
 Examples:
   mmft locate -p GAATTC genome.fa              EcoRI sites
   mmft locate -p TTAGGG,CCCTAA -c asm.fa       counts per sequence
-  mmft locate -p ACGTRYN -s + seqs.fa"
+  mmft locate -p ACGTRYN -s + seqs.fa
+  mmft locate --circular -p GAATTC plastid.fa   including sites across the origin"
 )]
 pub struct LocateArgs {
     #[command(flatten)]
@@ -51,6 +52,10 @@ pub struct LocateArgs {
     /// Print counts per sequence and pattern (ID, pattern, hits) instead of BED
     #[arg(short = 'c', long)]
     pub count: bool,
+    /// Sequences are circular: also find hits across the origin (their BED end is
+    /// past the sequence length)
+    #[arg(long)]
+    pub circular: bool,
 }
 
 #[derive(Args, Debug)]
@@ -79,7 +84,7 @@ pub struct SkewArgs {
 
 /// A pattern as one IUPAC class set per position, matching the base
 /// classes of `seq::strip_classify` (A=1 C=2 G=4 T=8 N=16).
-fn classes(p: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn classes(p: &[u8]) -> Result<Vec<u8>> {
     p.iter()
         .map(|&b| {
             Ok(match b {
@@ -149,6 +154,9 @@ pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
         before: longest.saturating_sub(1),
         ..Plan::default()
     };
+    let keep = longest.saturating_sub(1);
+    // (circular) classes of the record's first and last `keep` bases
+    let mut ends: (Vec<u8>, Vec<u8>) = Default::default();
     ctx.each_input(&a.input.files, |_, _, r| {
         pieces::run(
             r,
@@ -157,6 +165,10 @@ pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
             |rec| Some((rec.id().to_vec(), 0)),
             Vec::new,
             |s: &mut Vec<u8>, v| {
+                let mut head = Vec::new();
+                if a.circular && v.piece.first() {
+                    first_classes(v.raw, keep, &mut head);
+                }
                 // classes of the piece after those of its context, a cache-
                 // sized block at a time, keeping the last `longest - 1` so
                 // hits across blocks are found; positions are relative to
@@ -208,13 +220,22 @@ pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
                     });
                     s.truncate(n);
                 }
-                (bases, cnt, found)
+                let tail = if a.circular && v.piece.last() {
+                    s[s.len().saturating_sub(keep)..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                (bases, cnt, found, head, tail)
             },
-            |p, (bases, cnt, found)| {
+            |p, (bases, cnt, found, head, tail)| {
                 if p.first() {
                     offset = 0;
                     hits.iter_mut().for_each(|h| h.clear());
                     counts.fill(0);
+                    ends.0 = head;
+                }
+                if p.last() {
+                    ends.1 = tail;
                 }
                 for (pi, c) in cnt.into_iter().enumerate() {
                     counts[pi] += c;
@@ -225,6 +246,32 @@ pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
                 offset += bases as i64;
                 if !p.last() {
                     return Ok(());
+                }
+                if a.circular && keep > 0 && offset > 0 {
+                    // hits that start in the last bases and run on into the first
+                    let (head, tail) = (&ends.0, &ends.1);
+                    let t = tail.len();
+                    let mut j = Vec::with_capacity(t + head.len() + longest + 32);
+                    j.extend_from_slice(tail);
+                    // a sequence shorter than the motif: round as often as needed
+                    for i in 0..keep.max(head.len()) {
+                        j.push(head[i % head.len()]);
+                    }
+                    let n = j.len();
+                    j.resize(n + longest + 32, 0);
+                    seq::motif_scan(&j, n, &scan_pats, |k, at, mut bits| {
+                        while bits != 0 {
+                            let i = at + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            if i < t && i + lens[k] > t {
+                                let (pi, st) = owner[k];
+                                counts[pi] += 1;
+                                if !a.count {
+                                    hits[pi].push((offset - t as i64 + i as i64, st));
+                                }
+                            }
+                        }
+                    });
                 }
                 let id = &p.meta.head;
                 for (pi, pat) in pats.iter().enumerate() {
@@ -269,6 +316,20 @@ const DEFAULT_MOTIFS: &[(&str, &str)] = &[
     ("nematode (C. elegans)", "TTAGGC"),
     ("ciliate", "TTGGGG"),
 ];
+
+/// Base classes (`seq::strip_classify`) of the first `n` bases of a raw sequence.
+fn first_classes(raw: &[u8], n: usize, out: &mut Vec<u8>) {
+    let mut take = (n + n / 16 + 64).min(raw.len());
+    loop {
+        out.clear();
+        seq::strip_classify(&raw[..take], out);
+        if out.len() >= n || take == raw.len() {
+            break;
+        }
+        take = (take * 2).min(raw.len());
+    }
+    out.truncate(n);
+}
 
 /// First `n` bases of a raw (multi-line) sequence.
 fn head_bases(raw: &[u8], n: usize, out: &mut Vec<u8>) {

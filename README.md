@@ -4,8 +4,12 @@
 be (e.g. than `seqkit` and `samtools` for equivalent tasks), having
 been aggressively optimised. In short, `mmft`:
 
-- Reads FASTA (and 4-line FASTQ) from files or stdin, **plain, gzip or BGZF**,
-  detected from the bytes rather than the file name.
+- Reads FASTA, 4-line FASTQ and **GenBank/EMBL** from files or stdin, **plain,
+  gzip or BGZF**, detected from the bytes rather than the file name. Record
+  commands write FASTQ back out for FASTQ input; GenBank/EMBL are read as FASTA,
+  and `features` pulls out their annotated genes.
+- Knows about **circular sequences** (organelles, plasmids): regions and motif
+  hits across the origin, and rotation to a new start.
 - BGZF (what `bgzip` and ToL/INSDC releases use) is **decompressed on several
   threads** with libdeflate.
 - Uses **`.fai`/`.gzi` indexes** when they exist and are fresh: `len`/`names`/
@@ -82,15 +86,15 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `gc` | GC fraction per record |
 | `comp` | per record: length, A C G T N other, GC%, soft-masked % |
 | `gaps` | N runs as BED (`-m` minimum length) |
-| `locate` | motif hits as BED6, both strands, IUPAC codes, overlapping; `-c` counts |
+| `locate` | motif hits as BED6, both strands, IUPAC codes, overlapping; `-c` counts; `--circular` also across the origin |
 | `telomere` | telomeric repeat counts at each end (known motifs or `-m`) |
 | `skew` | GC skew and cumulative skew in windows |
 | **Records** | |
-| `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc` |
+| `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc`; `-f N` flanks, `-e N` the first and last N bases of each sequence, `-c` circular (regions across the origin); FASTQ keeps qualities |
 | `faidx` (`index`) | write a samtools-compatible `.fai` (+ `.gzi` for BGZF); with regions, extract them |
 | `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
 | `filter`, `regex` | shorthands for `grep -f` and `grep -r` |
-| `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`) |
+| `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`), FASTQ to FASTA (`-a`) |
 | `reverse` (`revcomp`, `rc`) | reverse-complement (IUPAC aware) |
 | `translate` | any frames (`-f 1,-1` or `-f 6`), NCBI genetic codes (`-T 5`; `--list-tables`), ambiguous codons resolved where possible (GCN → A), `-x` drops a final stop |
 | `head` | first N records |
@@ -101,6 +105,9 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `merge` | concatenate all records into one, `-p` Ns between them, `-t` prints where each starts |
 | `split` | files of `-n` records, `-p` equal parts, or one per record (`-i`); `-z` writes BGZF |
 | `min` | rotate circular sequences to the minimal rotation over both strands |
+| `rotate` | rotate circular sequences to start at a position (`-p`), the first match of a motif (`-m`, `-b` either strand), or per-sequence starts (`-f ID POS [STRAND]`); `-t` reports the moves |
+| **Annotation** | |
+| `features` (`feat`) | GenBank/EMBL feature sequences by type (`-t CDS,tRNA`) and gene (`-g rbcL`): joins, complements and origin-spanning locations; proteins from `/translation` (`-p`) or translated (`--translate`, honours `/codon_start` and `/transl_table`); `-l` lists features as a table |
 
 Options shared by every command:
 
@@ -129,6 +136,16 @@ Options shared by every command:
   gives a warning and is ignored, and so does a FASTQ index. Like samtools,
   `faidx` leaves empty sequences out of the `.fai`.
 - A `>` only starts a record at the beginning of a line.
+- **FASTQ** in gives FASTQ out from the record commands (`grep`, `head`, `seq`,
+  `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`);
+  qualities follow cuts and reverse complements. `seq -a` writes FASTA.
+- **GenBank/EMBL** records become `>ACCESSION.VERSION DEFINITION` with the
+  sequence uppercased (as Biopython and NCBI write them). They can't be
+  indexed; `mmft seq -o x.fa` converts once.
+- **Circular coordinates:** with `extract -c`, a region may cross the origin as
+  `START-END` with START after END (`ctg:150000-200`) or with END past the
+  length (`ctg:154000-154600`, the GFF convention); headers use the first
+  form. `locate --circular` gives such hits a BED end past the length.
 - `grep -p/-f` stops reading a file once every requested ID has been found,
   because IDs are assumed unique.
 
@@ -139,12 +156,19 @@ mmft stats asm.fa.gz                          # contiguity, gaps, GC, masking
 mmft len asm.fa.gz | sort -k2,2nr | head -5   # five longest sequences
 mmft extract asm.fa.gz chr1:1-1000 chrM       # regions, fast with .fai/.gzi
 mmft extract -b genes.bed -N genome.fa        # BED regions named by column 4
-mmft grep -f ids.txt -v reads.fq.gz           # drop listed reads (FASTA out)
+mmft grep -f ids.txt -v reads.fq.gz           # drop listed reads (FASTQ stays FASTQ)
 mmft seq -m 1000 -i -w 0 asm.fa               # >= 1 kb, bare IDs, one line each
 mmft translate -T 5 -x cds.fa                 # invertebrate mitochondrial code
 mmft locate -p TTAGGG -c asm.fa               # telomere motif counts
 mmft sort -o sorted.fa.gz asm.fa && mmft faidx sorted.fa.gz
 zcat ncbi.fna.gz | mmft seq -o asm.fa.gz      # plain gzip -> indexable BGZF
+mmft extract -e 20k asm.fa.gz                 # first and last 20 kb of each sequence
+mmft extract -b hits.bed -f 5k -N asm.fa      # BED hits with 5 kb of flank
+mmft extract -c mito.fa ctg1:367000-2000      # across the origin of a circular contig
+mmft rotate -m ATGACCATG -b -t mito.fa 2> moved.tsv   # start at a gene, either strand
+mmft features -p -g clpP refs/*.gb > clpP.faa # one gene's proteins from GenBank files
+mmft features -t all -l NC_000932.1.gb        # every feature as a table
+mmft seq ref.gb > ref.fa                      # GenBank to FASTA
 ```
 
 ## Changes in 0.4.0

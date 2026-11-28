@@ -2,13 +2,13 @@
 //! reverse, translate, head, rename, min.
 
 use super::pieces::{self, Plan, Pool};
-use super::{Ctx, Files, Width, Wrap};
-use crate::io::fasta::Record;
+use super::{write_record, Ctx, Files, Width, Wrap};
+use crate::io::fasta::{Format, Record};
 use crate::io::output::{Out, Wrapping};
 use crate::seq;
 use crate::translate::{Code, TABLES};
 use anyhow::{bail, Context, Result};
-use clap::Args;
+use clap::{ArgGroup, Args};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -111,6 +111,9 @@ pub struct SeqArgs {
     /// Remove alignment gaps ('-' and '.')
     #[arg(short = 'g', long)]
     pub remove_gaps: bool,
+    /// Write FASTA even for FASTQ input (drop the qualities)
+    #[arg(short = 'a', long)]
+    pub fasta: bool,
     #[command(flatten)]
     pub wrap: Wrap,
 }
@@ -176,14 +179,47 @@ pub struct RenameArgs {
     pub strict: bool,
 }
 
-/// Writes `rec` unchanged (raw lines), or rewrapped if a width was given.
+#[derive(Args, Debug)]
+#[command(group(ArgGroup::new("to").required(true).args(["position", "motif", "file"])))]
+#[command(
+    after_help = "Rotates circular sequences (organelles, plasmids) to a new first base. \
+With -m, the first match of the motif (IUPAC, either case, also across the origin) becomes \
+the start; with -b a match on the reverse strand counts too, and the sequence is then \
+reverse-complemented so the motif reads forward from base 1. Sequences without a match, or \
+missing from -f, are written unchanged. -t prints what was done, as -f reads it back: ID, \
+new first base (1-based, old coordinates), strand, length.
+
+Examples:
+  mmft rotate -p 1001 plasmid.fa              base 1001 becomes base 1
+  mmft rotate -m ATGACCATG -b mito.fa         start at a gene's first bases, either strand
+  mmft rotate -f starts.tsv -t asm.fa 2> moved.tsv   per-sequence starts (ID POS [+|-])"
+)]
+pub struct RotateArgs {
+    #[command(flatten)]
+    pub input: Files,
+    /// New first base (1-based) of every sequence
+    #[arg(short = 'p', long, value_name = "POS")]
+    pub position: Option<String>,
+    /// Start each sequence at the first match of this motif
+    #[arg(short = 'm', long, value_name = "SEQ")]
+    pub motif: Option<String>,
+    /// With -m, also match the reverse strand (then reverse-complement the sequence)
+    #[arg(short = 'b', long, requires = "motif")]
+    pub both_strands: bool,
+    /// Per-sequence starts: ID, POS (1-based) and optionally a strand; '-' gives the
+    /// reverse complement, starting at the complement of POS
+    #[arg(short = 'f', long, value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// Print ID, new first base, strand and length of each sequence to stderr
+    #[arg(short = 't', long)]
+    pub track: bool,
+    #[command(flatten)]
+    pub wrap: Wrap,
+}
+
+/// Writes `rec` unchanged (raw lines, or FASTQ), or rewrapped if a width was given.
 fn write_rec(out: &mut Out, rec: &Record, w: &mut Width, buf: &mut Vec<u8>) -> std::io::Result<()> {
-    if w.is_fixed() {
-        rec.clean_seq(buf);
-        out.fasta(rec.head, buf, w.get())
-    } else {
-        out.fasta_raw(rec.head, rec.seq)
-    }
+    write_record(out, rec.head, rec.seq, rec.qual, w, buf)
 }
 
 fn read_ids(path: &Path) -> Result<HashSet<Vec<u8>>> {
@@ -330,6 +366,46 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
     };
     let head_of = |rec: &Record| if a.id_only { rec.id() } else { rec.head }.to_vec();
     ctx.each_input(&a.input.files, |_, _, r| {
+        if r.peek_format()? == Some(Format::Fastq) {
+            // reads: one short line each, transformed with their qualities
+            let (mut s, mut q) = (Vec::new(), Vec::new());
+            while let Some(rec) = r.next()? {
+                if !passes(&rec) {
+                    continue;
+                }
+                s.clear();
+                s.extend_from_slice(rec.seq);
+                q.clear();
+                q.extend_from_slice(rec.qual.unwrap_or_default());
+                if a.remove_gaps {
+                    let mut k = 0;
+                    for i in 0..s.len() {
+                        if s[i] != b'-' && s[i] != b'.' {
+                            s[k] = s[i];
+                            q[k] = q[i];
+                            k += 1;
+                        }
+                    }
+                    s.truncate(k);
+                    q.truncate(k);
+                }
+                if a.upper {
+                    s.make_ascii_uppercase();
+                } else if a.lower {
+                    s.make_ascii_lowercase();
+                }
+                if a.revcomp {
+                    seq::revcomp(&mut s);
+                    q.reverse();
+                }
+                if a.fasta {
+                    out.fasta(&head_of(&rec), &s, a.wrap.width.unwrap_or(0))?;
+                } else {
+                    out.fastq(&head_of(&rec), &s, &q)?;
+                }
+            }
+            return Ok(());
+        }
         if !transform && !w.is_fixed() {
             // records copied through as they are
             while let Some(rec) = r.next()? {
@@ -431,6 +507,7 @@ pub fn reverse(ctx: &Ctx, a: &WrapFiles) -> Result<()> {
             revcomp: true,
             id_only: false,
             remove_gaps: false,
+            fasta: false,
             wrap: a.wrap.clone(),
         },
     )
@@ -643,6 +720,14 @@ pub fn rename(ctx: &Ctx, a: &RenameArgs) -> Result<()> {
                 id.extend_from_slice(rec.id());
             }
             let desc = if a.id_only { None } else { rec.desc() };
+            if let Some(q) = rec.qual {
+                if let Some(d) = desc {
+                    id.push(b' ');
+                    id.extend_from_slice(d);
+                }
+                out.fastq(&id, rec.seq, q)?;
+                continue;
+            }
             out.header(&id, desc)?;
             if !rec.seq.is_empty() {
                 out.put(rec.seq)?;
@@ -721,9 +806,205 @@ pub fn min(ctx: &Ctx, a: &WrapFiles) -> Result<()> {
     Ok(out.finish()?)
 }
 
+/// Per-sequence starts for `rotate -f`: ID -> (1-based position, minus strand).
+fn read_starts(path: &Path) -> Result<HashMap<Vec<u8>, (u64, bool)>> {
+    let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let mut m = HashMap::new();
+    for (i, line) in BufReader::new(f).split(b'\n').enumerate() {
+        let line = line?;
+        let toks: Vec<&[u8]> = line
+            .split(|b| b.is_ascii_whitespace())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if toks.is_empty() || toks[0].starts_with(b"#") {
+            continue;
+        }
+        let bad = || format!("{}:{}: expected ID POS [STRAND]", path.display(), i + 1);
+        let pos = toks
+            .get(1)
+            .and_then(|t| std::str::from_utf8(t).ok())
+            .and_then(|t| crate::util::parse_pos(t).ok())
+            .filter(|&p| p > 0)
+            .with_context(bad)?;
+        let minus = match toks.get(2).copied() {
+            None | Some(b"+") | Some(b".") => false,
+            Some(b"-") => true,
+            Some(_) => bail!(bad()),
+        };
+        m.insert(toks[0].to_vec(), (pos, minus));
+    }
+    Ok(m)
+}
+
+/// First match of any pattern in a circular sequence of classes, as
+/// (position, pattern index): the earliest start, ties to the lower index.
+fn first_match(cls: &mut Vec<u8>, pats: &[Vec<u8>]) -> Option<(usize, usize)> {
+    let len = cls.len();
+    let longest = pats.iter().map(|p| p.len()).max().unwrap_or(0);
+    if len == 0 || longest == 0 {
+        return None;
+    }
+    // wrap: the first bases again after the last (as often as needed for
+    // a motif longer than the sequence)
+    let extra = longest - 1;
+    for i in 0..extra {
+        let b = cls[i % len];
+        cls.push(b);
+    }
+    let n = cls.len();
+    cls.resize(n + longest + 32, 0);
+    let mut best: Option<(usize, usize)> = None;
+    seq::motif_scan(cls, n, pats, |k, j, bits| {
+        let i = j + bits.trailing_zeros() as usize;
+        if i < len && best.map_or(true, |b| (i, k) < b) {
+            best = Some((i, k));
+        }
+    });
+    cls.truncate(len);
+    best
+}
+
+pub fn rotate(ctx: &Ctx, a: &RotateArgs) -> Result<()> {
+    let pos = a
+        .position
+        .as_deref()
+        .map(crate::util::parse_pos)
+        .transpose()?;
+    if pos == Some(0) {
+        bail!("positions are 1-based");
+    }
+    let starts = a.file.as_deref().map(read_starts).transpose()?;
+    let mut pats: Vec<Vec<u8>> = Vec::new();
+    let mut mlen = 0;
+    if let Some(m) = &a.motif {
+        let up = m.trim().to_ascii_uppercase().into_bytes();
+        if up.is_empty() {
+            bail!("empty motif");
+        }
+        mlen = up.len();
+        pats.push(super::motif::classes(&up)?);
+        if a.both_strands {
+            pats.push(super::motif::classes(&seq::revcomp_of(&up))?);
+        }
+    }
+    let mut out = ctx.out()?;
+    let mut w = Width::new(&a.wrap, 80);
+    let (mut buf, mut cls) = (Vec::new(), Vec::new());
+    let mut track = Vec::new();
+    let (mut missed, mut n) = (0u64, 0u64);
+    ctx.each_input(&a.input.files, |_, _, r| {
+        while let Some(rec) = r.next()? {
+            n += 1;
+            let width = w.for_raw(rec.seq);
+            rec.clean_seq(&mut buf);
+            let len = buf.len();
+            // the new first base (0-based, old coordinates) and strand
+            let to: Option<(usize, bool)> = if len == 0 {
+                None
+            } else if let Some(p) = pos {
+                if p as usize > len {
+                    bail!(
+                        "--position {p} is past the end of {} ({len} bases)",
+                        String::from_utf8_lossy(rec.id())
+                    );
+                }
+                Some((p as usize - 1, false))
+            } else if let Some(m) = &starts {
+                match m.get(rec.id()) {
+                    Some(&(p, minus)) => {
+                        if p as usize > len {
+                            bail!(
+                                "start {p} is past the end of {} ({len} bases)",
+                                String::from_utf8_lossy(rec.id())
+                            );
+                        }
+                        Some((p as usize - 1, minus))
+                    }
+                    None => None,
+                }
+            } else {
+                cls.clear();
+                seq::strip_classify(rec.seq, &mut cls);
+                // on '-', the motif's first base is the complement of the
+                // last base it covers
+                first_match(&mut cls, &pats).map(|(i, k)| match k {
+                    0 => (i, false),
+                    _ => ((i + mlen - 1) % len, true),
+                })
+            };
+            let Some((at, minus)) = to else {
+                if len > 0 {
+                    missed += 1;
+                }
+                out.fasta(rec.head, &buf, width)?;
+                if a.track {
+                    track.push((rec.id().to_vec(), 1, '+', len));
+                }
+                continue;
+            };
+            let s = if minus {
+                let mut v = rotated(&buf, (at + 1) % len);
+                seq::revcomp(&mut v);
+                v
+            } else {
+                rotated(&buf, at)
+            };
+            out.fasta(rec.head, &s, width)?;
+            if a.track {
+                track.push((
+                    rec.id().to_vec(),
+                    at + 1,
+                    if minus { '-' } else { '+' },
+                    len,
+                ));
+            }
+        }
+        Ok(())
+    })?;
+    out.finish()?;
+    if a.track {
+        use std::io::Write;
+        let mut e = std::io::stderr().lock();
+        for (id, at, st, len) in track {
+            e.write_all(&id)?;
+            writeln!(e, "\t{at}\t{st}\t{len}")?;
+        }
+    }
+    if missed > 0 {
+        let why = if a.motif.is_some() {
+            "had no motif match"
+        } else {
+            "were not in the start file"
+        };
+        eprintln!("mmft rotate: {missed} of {n} sequence(s) {why}; written unchanged");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_match_wraps_and_picks_earliest() {
+        let cl = |s: &[u8]| {
+            let mut v = Vec::new();
+            seq::strip_classify(s, &mut v);
+            v
+        };
+        let p = |s: &[u8]| super::super::motif::classes(s).unwrap();
+        // across the origin: "GAT" starts at the last base
+        let mut c = cl(b"ATCCCCG");
+        assert_eq!(first_match(&mut c, &[p(b"GAT")]), Some((6, 0)));
+        assert_eq!(c.len(), 7);
+        let mut c = cl(b"CCATGCCCATG");
+        assert_eq!(first_match(&mut c, &[p(b"ATG"), p(b"CAT")]), Some((1, 1)));
+        let mut c = cl(b"CCCC");
+        assert_eq!(first_match(&mut c, &[p(b"ATG")]), None);
+        // motif longer than the sequence
+        let mut c = cl(b"AC");
+        assert_eq!(first_match(&mut c, &[p(b"CACA")]), Some((1, 0)));
+    }
 
     fn naive(s: &[u8]) -> Vec<u8> {
         (0..s.len().max(1))

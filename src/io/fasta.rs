@@ -9,9 +9,12 @@
 //!   to a callback in raw chunks, so whole chromosomes never need to fit in
 //!   memory (used by `len`, `stats`, `gc`, `comp`, `gaps`, `faidx`).
 //!
-//! FASTQ input is accepted too (detected from a leading `@`); its sequence is
-//! used and quality ignored, so every command can read reads directly.
+//! FASTQ input is accepted too (detected from a leading `@`): records carry
+//! their quality line, so record commands can write FASTQ back out. GenBank
+//! and EMBL flat files (a leading `LOCUS` / `ID`) are converted to FASTA on
+//! the fly (see `flat`), so every command reads them too.
 
+use super::flat;
 use crate::seq;
 use anyhow::{bail, Result};
 use memchr::memchr;
@@ -64,6 +67,8 @@ pub struct Reader {
     windows: Vec<usize>,
     /// count line breaks while finding records (else `nl` is unknown)
     counting: bool,
+    /// the input was a GenBank/EMBL flat file, read as converted FASTA
+    flat: Option<flat::Kind>,
 }
 
 /// `Record::nl` when line breaks were not counted.
@@ -75,6 +80,8 @@ pub struct Span {
     pub seq: Range<usize>,
     /// line-break bytes in `seq`
     pub nl: usize,
+    /// FASTQ: the quality line
+    pub qual: Option<Range<usize>>,
 }
 
 /// One record. `seq` is raw: it may contain `\n`/`\r` (multi-line FASTA).
@@ -84,6 +91,8 @@ pub struct Record<'a> {
     /// line-break bytes (`\n`, `\r`) in `seq`, counted while reading
     /// (unless the reader was told not to)
     pub nl: usize,
+    /// FASTQ: the quality line (then `seq` is one clean line)
+    pub qual: Option<&'a [u8]>,
 }
 
 impl<'a> Record<'a> {
@@ -157,11 +166,21 @@ impl Reader {
             window: 0,
             windows: Vec::new(),
             counting: true,
+            flat: None,
         }
     }
 
-    /// Reads straight out of a memory-mapped file (no copies).
+    /// Reads straight out of a memory-mapped file (no copies). A GenBank or
+    /// EMBL file is converted to FASTA instead (so `share_map` gives None).
     pub fn from_mmap(map: memmap2::Mmap) -> Self {
+        let start = map
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(map.len());
+        if let Some(kind) = flat::sniff(&map[start..]) {
+            let src = flat::MapRead::new(Arc::new(map), start);
+            return Self::from_flat(Box::new(src), kind);
+        }
         Reader {
             src: None,
             end: map.len(),
@@ -177,7 +196,27 @@ impl Reader {
             window: 0,
             windows: Vec::new(),
             counting: true,
+            flat: None,
         }
+    }
+
+    fn from_flat(src: Box<dyn Read + Send>, kind: flat::Kind) -> Self {
+        let conv = flat::ToFasta::new(io::BufReader::with_capacity(1 << 20, src), kind);
+        let mut r = Self::new(Box::new(conv));
+        r.flat = Some(kind);
+        r
+    }
+
+    /// Whether the input is a GenBank/EMBL flat file read as FASTA (its
+    /// stream offsets are those of the converted text, so it can't be indexed).
+    pub fn flat_file(&self) -> Option<flat::Kind> {
+        self.flat
+    }
+
+    /// Format of the next record (and so of the input), without reading it.
+    /// None at EOF.
+    pub fn peek_format(&mut self) -> Result<Option<Format>> {
+        self.start_record()
     }
 
     /// Records are only copied through: find them with a plain `>` search,
@@ -264,6 +303,7 @@ impl Reader {
             head: &d[sp.head.clone()],
             seq: &d[sp.seq.clone()],
             nl: sp.nl,
+            qual: sp.qual.clone().map(|q| &d[q]),
         }
     }
 
@@ -335,6 +375,25 @@ impl Reader {
         self.release();
         if !self.skip_blank()? {
             return Ok(None);
+        }
+        if self.format.is_none() && self.flat.is_none() && self.data()[self.pos] != b'>' {
+            // a GenBank/EMBL stream: read it through the converter
+            while self.end - self.pos < 8 && self.fill()? {}
+            if let Some(kind) = flat::sniff(&self.data()[self.pos..self.end]) {
+                let Store::Owned(buf) = &self.store else {
+                    unreachable!("mapped flat files are converted when opened")
+                };
+                let rest = buf[self.pos..self.end].to_vec();
+                let src: Box<dyn Read + Send> = match self.src.take() {
+                    Some(s) => Box::new(io::Cursor::new(rest).chain(s)),
+                    None => Box::new(io::Cursor::new(rest)),
+                };
+                let (counting, window) = (self.counting, self.window);
+                *self = Self::from_flat(src, kind);
+                self.counting = counting;
+                self.window = window;
+                return self.start_record();
+            }
         }
         let c = self.data()[self.pos];
         let fmt = match (c, self.format) {
@@ -462,6 +521,7 @@ impl Reader {
             head: p + 1..p + 1 + trim_cr(&self.data()[p + 1..p + hend]).len(),
             seq: p + seq_start..p + next,
             nl,
+            qual: None,
         }
     }
 
@@ -497,21 +557,19 @@ impl Reader {
             let off = self.base + p as u64;
             bail!("FASTQ record at byte {off}: sequence and quality lengths differ");
         }
-        let nl = s - h - 1 - seq.len();
+        let (slen, qlen) = (seq.len(), qual.len());
         if self.window > 0 {
-            let raw = &self.data()[p + h + 1..p + s];
-            let mut w: Vec<usize> = raw.chunks(self.window).map(seq::count_newlines).collect();
-            if w.is_empty() {
-                w.push(0);
-            }
-            self.windows = w;
+            self.windows.clear();
+            self.windows.resize(slen.div_ceil(self.window).max(1), 0);
         }
+        let qs = p + (pl + 1).min(q);
         self.seq_offset = self.base + (p + h + 1) as u64;
         self.pos = (p + q + 1).min(self.end);
         Ok(Some(Span {
             head: p + 1..p + 1 + trim_cr(&self.data()[p + 1..p + h]).len(),
-            seq: p + h + 1..p + s,
-            nl,
+            seq: p + h + 1..p + h + 1 + slen,
+            nl: 0,
+            qual: Some(qs..qs + qlen),
         }))
     }
 

@@ -1,6 +1,6 @@
 //! Commands that hold or regroup records: sample, sort, dedup, merge, split.
 
-use super::{Ctx, Files, Width, Wrap};
+use super::{write_record, Ctx, Files, Width, Wrap};
 use crate::io::fasta::{id_of, Record};
 use crate::io::input::Inputs;
 use crate::io::output::Out;
@@ -93,7 +93,7 @@ pub struct MergeArgs {
 #[derive(Args, Debug)]
 #[command(group(ArgGroup::new("how").required(true).args(["number", "parts", "by_id"])))]
 #[command(
-    after_help = "Files are named STEM_chunk_K.fa (K from 0) or ID.fa, in --dir. \
+    after_help = "Files are named STEM_chunk_K.fa (K from 0) or ID.fa (.fq for FASTQ), in --dir. \
 Mind the team file-count quota when splitting into many files."
 )]
 pub struct SplitArgs {
@@ -123,6 +123,7 @@ pub struct SplitArgs {
 struct Owned {
     head: Vec<u8>,
     seq: Vec<u8>,
+    qual: Option<Vec<u8>>,
 }
 
 impl Owned {
@@ -131,17 +132,19 @@ impl Owned {
         self.head.extend_from_slice(r.head);
         self.seq.clear();
         self.seq.extend_from_slice(r.seq);
+        match (r.qual, &mut self.qual) {
+            (Some(q), Some(v)) => {
+                v.clear();
+                v.extend_from_slice(q);
+            }
+            (q, v) => *v = q.map(|q| q.to_vec()),
+        }
     }
 }
 
-fn write_owned(out: &mut Out, head: &[u8], raw: &[u8], w: &Width) -> std::io::Result<()> {
-    if w.is_fixed() {
-        let mut s = Vec::with_capacity(raw.len());
-        seq::strip_newlines(raw, &mut s);
-        out.fasta(head, &s, w.get())
-    } else {
-        out.fasta_raw(head, raw)
-    }
+/// Writes a record as read (FASTQ stays FASTQ), rewrapped if `-w` was given.
+fn write_owned(out: &mut Out, rec: &Record, w: &Width) -> std::io::Result<()> {
+    write_record(out, rec.head, rec.seq, rec.qual, w, &mut Vec::new())
 }
 
 pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
@@ -155,7 +158,7 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
         ctx.each_input(&a.input.files, |_, _, r| {
             while let Some(rec) = r.next()? {
                 if rng.unit() < p {
-                    write_owned(&mut out, rec.head, rec.seq, &w)?;
+                    write_owned(&mut out, &rec, &w)?;
                 }
             }
             Ok(())
@@ -189,8 +192,9 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
                 eprintln!("mmft sample: {lab} has only {i} records; all kept");
             }
             res.sort_unstable_by_key(|x| x.0);
+            let mut buf = Vec::new();
             for (_, o) in &res {
-                write_owned(&mut out, &o.head, &o.seq, &w)?;
+                write_record(&mut out, &o.head, &o.seq, o.qual.as_deref(), &w, &mut buf)?;
             }
             Ok(())
         })?;
@@ -230,7 +234,7 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
         let mut i = 0;
         while let Some(rec) = r.next()? {
             if keep[i] {
-                write_owned(&mut out, rec.head, rec.seq, &w)?;
+                write_owned(&mut out, &rec, &w)?;
             }
             i += 1;
         }
@@ -240,27 +244,39 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
 
 pub fn sort(ctx: &Ctx, a: &SortArgs) -> Result<()> {
     // records as positions: in the file's mapping when it is memory-mapped
-    // (nothing copied), else in an arena. (store, head, seq, bases)
+    // (nothing copied), else in an arena
     let mut stores: Vec<Store> = Vec::new();
-    let mut recs: Vec<(usize, Range<usize>, Range<usize>, u64)> = Vec::new();
+    let mut recs: Vec<Pos> = Vec::new();
     ctx.each_input(&a.input.files, |_, _, r| {
         let k = stores.len();
         match r.share_map() {
             Some(m) => {
                 while let Some(sp) = r.next_span()? {
                     let n = r.record(&sp).seq_len() as u64;
-                    recs.push((k, sp.head, sp.seq, n));
+                    recs.push(Pos {
+                        store: k,
+                        head: sp.head,
+                        seq: sp.seq,
+                        qual: sp.qual,
+                        bases: n,
+                    });
                 }
                 stores.push(Store::Map(m));
             }
             None => {
                 let mut data = Vec::new();
+                let put = |data: &mut Vec<u8>, b: &[u8]| {
+                    data.extend_from_slice(b);
+                    data.len() - b.len()..data.len()
+                };
                 while let Some(rec) = r.next()? {
-                    let h = data.len()..data.len() + rec.head.len();
-                    data.extend_from_slice(rec.head);
-                    let s = data.len()..data.len() + rec.seq.len();
-                    data.extend_from_slice(rec.seq);
-                    recs.push((k, h, s, rec.seq_len() as u64));
+                    recs.push(Pos {
+                        store: k,
+                        head: put(&mut data, rec.head),
+                        seq: put(&mut data, rec.seq),
+                        qual: rec.qual.map(|q| put(&mut data, q)),
+                        bases: rec.seq_len() as u64,
+                    });
                 }
                 stores.push(Store::Arena(data));
             }
@@ -276,8 +292,8 @@ pub fn sort(ctx: &Ctx, a: &SortArgs) -> Result<()> {
     if a.name {
         recs.sort_by(|x, y| {
             let o = natural_cmp(
-                id_of(&bytes(x.0)[x.1.clone()]),
-                id_of(&bytes(y.0)[y.1.clone()]),
+                id_of(&bytes(x.store)[x.head.clone()]),
+                id_of(&bytes(y.store)[y.head.clone()]),
             );
             if a.reverse {
                 o.reverse()
@@ -286,17 +302,28 @@ pub fn sort(ctx: &Ctx, a: &SortArgs) -> Result<()> {
             }
         });
     } else if a.reverse {
-        recs.sort_by_key(|x| x.3);
+        recs.sort_by_key(|x| x.bases);
     } else {
-        recs.sort_by_key(|x| std::cmp::Reverse(x.3));
+        recs.sort_by_key(|x| std::cmp::Reverse(x.bases));
     }
     let mut out = ctx.out()?;
     let w = Width::new(&a.wrap, 80);
-    for (k, h, s, _) in recs {
-        let d = bytes(k);
-        write_owned(&mut out, &d[h], &d[s], &w)?;
+    let mut buf = Vec::new();
+    for p in recs {
+        let d = bytes(p.store);
+        let q = p.qual.map(|q| &d[q]);
+        write_record(&mut out, &d[p.head], &d[p.seq], q, &w, &mut buf)?;
     }
     Ok(out.finish()?)
+}
+
+/// Where a record is held (for `sort`).
+struct Pos {
+    store: usize,
+    head: Range<usize>,
+    seq: Range<usize>,
+    qual: Option<Range<usize>>,
+    bases: u64,
 }
 
 enum Store {
@@ -340,7 +367,7 @@ pub fn dedup(ctx: &Ctx, a: &DedupArgs) -> Result<()> {
                 hashes.insert(h)
             };
             if new {
-                write_owned(&mut out, rec.head, rec.seq, &w)?;
+                write_owned(&mut out, &rec, &w)?;
             } else {
                 dropped += 1;
             }
@@ -484,7 +511,7 @@ pub fn split(ctx: &Ctx, a: &SplitArgs) -> Result<()> {
         bail!("-n/-p must be greater than zero");
     }
     std::fs::create_dir_all(&a.dir)?;
-    let ext = if a.gzip { "fa.gz" } else { "fa" };
+    let gz = if a.gzip { ".gz" } else { "" };
     let w = Width::new(&a.wrap, 80);
     let inputs = Inputs::new(&a.input.files)?;
     let mut files = 0u64;
@@ -513,6 +540,8 @@ pub fn split(ctx: &Ctx, a: &SplitArgs) -> Result<()> {
         let mut chunk = 0u64;
         while let Some(rec) = r.next()? {
             if cur.is_none() {
+                let ext = if rec.qual.is_some() { "fq" } else { "fa" };
+                let ext = format!("{ext}{gz}");
                 let name = if a.by_id {
                     // IDs that clash after sanitising get _1, _2, ... (never
                     // overwriting a file written earlier in this run)
@@ -530,7 +559,7 @@ pub fn split(ctx: &Ctx, a: &SplitArgs) -> Result<()> {
                 cur = Some(Out::open(Some(&a.dir.join(name)), ctx.threads)?);
                 files += 1;
             }
-            write_owned(cur.as_mut().unwrap(), rec.head, rec.seq, &w)?;
+            write_owned(cur.as_mut().unwrap(), &rec, &w)?;
             in_chunk += 1;
             if in_chunk == per {
                 cur.take().unwrap().finish()?;

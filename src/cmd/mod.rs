@@ -1,6 +1,7 @@
 //! Subcommands. Each module holds the clap arguments and the implementation.
 
 pub mod extract;
+pub mod features;
 pub mod motif;
 pub mod pieces;
 pub mod records;
@@ -10,6 +11,7 @@ pub mod report;
 use crate::io::fasta::Reader;
 use crate::io::input::{self, Inputs};
 use crate::io::output::Out;
+use crate::seq;
 use anyhow::{Context, Result};
 use clap::Args;
 use std::path::{Path, PathBuf};
@@ -58,16 +60,38 @@ impl Ctx {
 
 #[derive(Args, Clone, Debug)]
 pub struct Files {
-    /// FASTA/FASTQ file(s): plain, gzip or BGZF. None or '-' reads stdin
+    /// FASTA/FASTQ (or GenBank/EMBL) file(s): plain, gzip or BGZF. None or '-' reads stdin
     #[arg(value_name = "FASTA")]
     pub files: Vec<PathBuf>,
 }
 
 #[derive(Args, Clone, Debug)]
 pub struct Wrap {
-    /// Bases per output line (0 = one line) [default: same as the input]
+    /// Bases per output line (0 = one line) [default: same as the input]; FASTQ is
+    /// always one line
     #[arg(short = 'w', long, value_name = "N")]
     pub width: Option<usize>,
+}
+
+/// Writes a record as it was read: FASTQ (`qual` given) stays FASTQ; FASTA
+/// keeps its lines unless a width was given (`-w`).
+pub fn write_record(
+    out: &mut Out,
+    head: &[u8],
+    raw: &[u8],
+    qual: Option<&[u8]>,
+    w: &Width,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if let Some(q) = qual {
+        out.fastq(head, raw, q)
+    } else if w.is_fixed() {
+        buf.clear();
+        seq::strip_newlines(raw, buf);
+        out.fasta(head, buf, w.get())
+    } else {
+        out.fasta_raw(head, raw)
+    }
 }
 
 /// Line width of a raw multi-line sequence (bases on its first line), or 0

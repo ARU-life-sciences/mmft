@@ -277,6 +277,17 @@ impl Out {
         Ok(())
     }
 
+    /// Writes a FASTQ record (sequence and quality on one line each).
+    pub fn fastq(&mut self, head: &[u8], seq: &[u8], qual: &[u8]) -> io::Result<()> {
+        self.byte(b'@')?;
+        self.put(head)?;
+        self.byte(b'\n')?;
+        self.put(seq)?;
+        self.put(b"\n+\n")?;
+        self.put(qual)?;
+        self.byte(b'\n')
+    }
+
     /// Flushes everything; for BGZF output also writes the EOF block.
     pub fn finish(mut self) -> io::Result<()> {
         self.flush_buf()?;

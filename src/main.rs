@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 const ABOUT: &str = "mmft: a minimal, fast FASTA toolkit.
 
-Every command reads FASTA (or 4-line FASTQ) from files or stdin, plain, gzip or
-BGZF (detected from the bytes, not the name). BGZF is decompressed on several
-threads. Commands that only need names or lengths use a fresh .fai index if one
+Every command reads FASTA (or 4-line FASTQ, or GenBank/EMBL) from files or stdin,
+plain, gzip or BGZF (detected from the bytes, not the name). BGZF is decompressed
+on several threads. FASTQ in gives FASTQ out from record commands. Commands that only need names or lengths use a fresh .fai index if one
 exists, and `extract` seeks through .fai/.gzi indexes instead of reading the
 whole file. Tables are tab-separated; coordinates in regions are 1-based
 inclusive, and BED output is 0-based half-open.";
@@ -24,6 +24,9 @@ Examples:
   mmft translate -T 5 mito_cds.fa               translate with genetic code 5
   mmft faidx genome.fa.gz                       build .fai (+ .gzi) like samtools
   mmft sort -o sorted.fa.gz asm.fa              longest first, written as BGZF
+  mmft extract --ends 20k asm.fa.gz             first and last 20 kb of every sequence
+  mmft rotate -m ATGACC -b mito.fa              circular sequences start at a motif
+  mmft features -p -g rbcL refs/*.gb            proteins of a gene from GenBank files
 
 Run `mmft <command> -h` for a command's options.";
 
@@ -115,6 +118,11 @@ enum Cmd {
     Split(cmd::reorder::SplitArgs),
     /// Rotate each circular sequence to its minimal rotation over both strands
     Min(cmd::records::WrapFiles),
+    /// Rotate circular sequences to start at a position, a motif, or per-sequence starts
+    Rotate(cmd::records::RotateArgs),
+    /// Feature sequences or proteins from GenBank/EMBL (CDS, genes, tRNAs...), or a table
+    #[command(visible_alias = "feat")]
+    Features(cmd::features::FeaturesArgs),
     /// Telomeric repeat counts at each sequence end
     Telomere(cmd::motif::TelomereArgs),
     /// GC skew (G-C)/(G+C) in windows, with cumulative skew
@@ -159,6 +167,8 @@ fn main() {
         Cmd::Merge(a) => reorder::merge(&ctx, a),
         Cmd::Split(a) => reorder::split(&ctx, a),
         Cmd::Min(a) => records::min(&ctx, a),
+        Cmd::Rotate(a) => records::rotate(&ctx, a),
+        Cmd::Features(a) => features::features(&ctx, a),
         Cmd::Telomere(a) => motif::telomere(&ctx, a),
         Cmd::Skew(a) => motif::skew(&ctx, a),
     };

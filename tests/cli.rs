@@ -268,7 +268,34 @@ fn fastq_input() {
     let fq = d.join("r.fq");
     fs::write(&fq, "@r1 x\nACGTN\n+\nIIIII\n@r2\nGG\n+\nII\n").unwrap();
     assert_eq!(ok(&["len", p(&fq)]), "r1\t5\nr2\t2\n");
-    assert_eq!(ok(&["seq", p(&fq)]), ">r1 x\nACGTN\n>r2\nGG\n");
+    // record commands keep FASTQ; seq -a converts
+    assert_eq!(ok(&["seq", "-a", p(&fq)]), ">r1 x\nACGTN\n>r2\nGG\n");
+    assert_eq!(
+        ok(&["seq", p(&fq)]),
+        "@r1 x\nACGTN\n+\nIIIII\n@r2\nGG\n+\nII\n"
+    );
+    assert_eq!(ok(&["grep", "-p", "r2", p(&fq)]), "@r2\nGG\n+\nII\n");
+    assert_eq!(
+        ok(&["seq", "-r", "-i", p(&fq)]),
+        "@r1\nNACGT\n+\nIIIII\n@r2\nCC\n+\nII\n"
+    );
+    assert_eq!(
+        ok(&["sort", "-r", p(&fq)]),
+        "@r2\nGG\n+\nII\n@r1 x\nACGTN\n+\nIIIII\n"
+    );
+    assert_eq!(
+        ok(&["rename", "-p", "a_", p(&fq)]),
+        "@a_r1 x\nACGTN\n+\nIIIII\n@a_r2\nGG\n+\nII\n"
+    );
+    fs::write(&fq, "@r1\nACGTN\n+\nABCDE\n").unwrap();
+    assert_eq!(
+        ok(&["extract", "-r", "2-3", p(&fq)]),
+        "@r1:2-3\nCG\n+\nBC\n"
+    );
+    assert_eq!(
+        ok(&["extract", "-i", p(&fq), "r1:1-2"]),
+        "@r1:1-2/rc\nGT\n+\nBA\n"
+    );
 }
 
 #[test]
@@ -338,5 +365,152 @@ fn review_regressions() {
     assert_eq!(
         ok(&["extract", "--rc", "-b", p(&bed), p(&fa1)]),
         ">x:1-4/rc\nACGT\n>x:1-4/rc\nACGT\n"
+    );
+}
+
+#[test]
+fn flanks_ends_and_circular_regions() {
+    let d = dir("circ");
+    let f = d.join("c.fa");
+    // ten bases each: c is circular, AGCT... spans the origin
+    fs::write(&f, ">c\nCTTTTTTTAG\n>d desc\nACGTACGTAC\n").unwrap();
+    for idx in [false, true] {
+        if idx {
+            ok(&["faidx", p(&f)]);
+        }
+        assert_eq!(
+            ok(&["extract", "-f", "2", p(&f), "c:4-5"]),
+            ">c:2-7\nTTTTTT\n"
+        );
+        assert_eq!(
+            ok(&["extract", "-f", "5", p(&f), "c:2-3"]),
+            ">c:1-8\nCTTTTTTT\n"
+        );
+        assert_eq!(
+            ok(&["extract", "-e", "3", p(&f)]),
+            ">c:1-3\nCTT\n>c:8-10\nTAG\n>d:1-3\nACG\n>d:8-10\nTAC\n"
+        );
+        assert_eq!(
+            ok(&["extract", "-e", "20", p(&f), "d"]),
+            ">d:1-10\nACGTACGTAC\n"
+        );
+        // across the origin: START after END, or END past the length
+        assert_eq!(ok(&["extract", "-c", p(&f), "c:9-2"]), ">c:9-2\nAGCT\n");
+        assert_eq!(ok(&["extract", "-c", p(&f), "c:9-12"]), ">c:9-2\nAGCT\n");
+        assert_eq!(
+            ok(&["extract", "-c", "-f", "1", p(&f), "c:1-1"]),
+            ">c:10-2\nGCT\n"
+        );
+        assert_eq!(
+            ok(&["extract", "-c", "-i", p(&f), "c:10-1"]),
+            ">c:10-1/rc\nGC\n"
+        );
+        let bed = d.join("o.bed");
+        fs::write(&bed, "c\t8\t2\tori\t0\t+\n").unwrap();
+        assert_eq!(
+            ok(&["extract", "-c", "-N", "-b", p(&bed), p(&f)]),
+            ">ori\nAGCT\n"
+        );
+    }
+    let (_, err, success) = run(&["extract", p(&f), "c:9-2"]);
+    assert!(!success && err.contains("--circular"), "{err}");
+    let (_, err, success) = run(&["extract", "-e", "3", p(&f), "c:1-5"]);
+    assert!(!success && err.contains("names"), "{err}");
+}
+
+#[test]
+fn rotate_and_circular_locate() {
+    let d = dir("rot");
+    let f = d.join("c.fa");
+    // GAATTC across the origin; its reverse complement is itself
+    fs::write(&f, ">c x\nTTCAAACCCGAA\n>e\nCCCC\n").unwrap();
+    assert_eq!(ok(&["locate", "-p", "GAATTC", p(&f)]), "");
+    assert_eq!(
+        ok(&["locate", "--circular", "-p", "GAATTC", p(&f)]),
+        "c\t9\t15\tGAATTC\t.\t+\n"
+    );
+    assert_eq!(
+        ok(&["locate", "--circular", "-c", "-p", "GAATTC", p(&f)]),
+        "c\tGAATTC\t1\ne\tGAATTC\t0\n"
+    );
+    assert_eq!(
+        ok(&["rotate", "-p", "4", p(&f)]),
+        ">c x\nAAACCCGAATTC\n>e\nCCCC\n"
+    );
+    let (out, err, success) = run(&["rotate", "-m", "GAATTC", "-t", p(&f)]);
+    assert!(success);
+    assert_eq!(out, ">c x\nGAATTCAAACCC\n>e\nCCCC\n");
+    assert!(err.starts_with("c\t10\t+\t12\ne\t1\t+\t4\n"), "{err}");
+    assert!(
+        err.contains("1 of 2 sequence(s) had no motif match"),
+        "{err}"
+    );
+    // only on the reverse strand: reverse-complemented to read forward
+    fs::write(&f, ">c\nAACATGGGTT\n").unwrap();
+    assert_eq!(ok(&["rotate", "-m", "CCCATG", p(&f)]), ">c\nAACATGGGTT\n");
+    assert_eq!(
+        ok(&["rotate", "-b", "-m", "CCCATG", p(&f)]),
+        ">c\nCCCATGTTAA\n"
+    );
+    let starts = d.join("s.tsv");
+    fs::write(&starts, "c\t8\t-\n").unwrap();
+    assert_eq!(ok(&["rotate", "-f", p(&starts), p(&f)]), ">c\nCCCATGTTAA\n");
+}
+
+const GB: &str = "LOCUS       TEST1                     24 bp    DNA     circular PLN 01-JAN-2000
+DEFINITION  Test plastid.
+ACCESSION   TEST1
+VERSION     TEST1.2
+FEATURES             Location/Qualifiers
+     source          1..24
+     CDS             join(22..24,1..6)
+                     /gene=\"orfA\"
+                     /translation=\"MMK\"
+     CDS             complement(7..12)
+                     /gene=\"orfB\"
+                     /codon_start=1
+     tRNA            13..15
+                     /product=\"tRNA-Gly\"
+ORIGIN
+        1 aaatgaccca tgaaaaaaaa aatg
+//
+";
+
+#[test]
+fn genbank_input_and_features() {
+    let d = dir("gb");
+    let f = d.join("r.gb");
+    fs::write(&f, GB).unwrap();
+    assert_eq!(
+        ok(&["seq", p(&f)]),
+        ">TEST1.2 Test plastid\nAAATGACCCATGAAAAAAAAAATG\n"
+    );
+    assert_eq!(ok(&["len", p(&f)]), "TEST1.2\t24\n");
+    let (_, err, success) = run(&["faidx", p(&f)]);
+    assert!(!success && err.contains("GenBank"), "{err}");
+    assert_eq!(
+        ok(&["features", p(&f)]),
+        ">TEST1.2_orfA CDS join(22..24,1..6)\nATGAAATGA\n>TEST1.2_orfB CDS complement(7..12)\nCATGGG\n"
+    );
+    assert_eq!(
+        ok(&["features", "-p", p(&f)]),
+        ">TEST1.2_orfA CDS join(22..24,1..6)\nMMK\n>TEST1.2_orfB CDS complement(7..12)\nHG\n"
+    );
+    assert_eq!(
+        ok(&["features", "--translate", "-g", "ORFA", p(&f)]),
+        ">TEST1.2_orfA CDS join(22..24,1..6)\nMK\n"
+    );
+    assert_eq!(
+        ok(&["features", "-t", "trna", p(&f)]),
+        ">TEST1.2_tRNA-Gly tRNA 13..15 tRNA-Gly\nAAA\n"
+    );
+    let list = ok(&["features", "-t", "all", "-l", p(&f)]);
+    assert!(
+        list.contains("TEST1.2_orfA\torfA\tCDS\t1\t24\t+\t9\tjoin(22..24,1..6)\t\n"),
+        "{list}"
+    );
+    assert!(
+        list.contains("TEST1.2_orfB\torfB\tCDS\t7\t12\t-\t6\tcomplement(7..12)\t\n"),
+        "{list}"
     );
 }

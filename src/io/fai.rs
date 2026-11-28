@@ -160,6 +160,17 @@ impl Indexed {
                 } else {
                     None
                 };
+                let flat = map.as_deref().is_some_and(|m| {
+                    let i = m
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .unwrap_or(m.len());
+                    super::flat::sniff(&m[i..]).is_some()
+                });
+                if flat {
+                    // a .fai can't describe a GenBank/EMBL file
+                    return Ok(None);
+                }
                 Kind::Plain(map)
             }
             Compression::Bgzf => {
@@ -314,6 +325,12 @@ pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
     let mut r = input::open_reader(Some(fasta), threads)?;
     if r.next_header(&mut Vec::new())? == Some(Format::Fastq) {
         bail!("faidx: FASTQ indexes are not supported");
+    }
+    if r.flat_file().is_some() {
+        bail!(
+            "{} is GenBank/EMBL, which can't be indexed; convert it first: `mmft seq -o out.fa {0}`",
+            fasta.display()
+        );
     }
     drop(r);
     let mut entries = Vec::new();
