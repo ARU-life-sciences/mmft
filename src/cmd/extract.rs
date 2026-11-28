@@ -31,6 +31,7 @@ read START-END with START after END. FASTQ input gives FASTQ (qualities cut alon
 Examples:
   mmft extract genome.fa.gz chr1:1-1000 chrM
   mmft extract -b peaks.bed -N genome.fa
+  mmft extract -b te.bed -N --mark-strand no genome.fa   bare column-4 names, no '/rc'
   mmft extract -b hits.bed --flank 5k genome.fa   hits with 5 kb either side
   mmft extract --ends 20k asm.fa.gz             first and last 20 kb of every sequence
   mmft extract --ends 20k asm.fa.gz SUPER_1     ... of SUPER_1 only
@@ -54,12 +55,17 @@ pub struct ExtractArgs {
     /// Same START-END range from every record (1-based inclusive)
     #[arg(short = 'r', long, value_name = "START-END")]
     pub range: Option<String>,
-    /// Reverse-complement every extracted sequence, whatever its BED strand (header gets '/rc')
+    /// Reverse-complement every extracted sequence, whatever its BED strand (header gets '/rc'
+    /// unless --mark-strand says otherwise)
     #[arg(short = 'i', long = "rc")]
     pub rc: bool,
     /// Name BED records by column 4 instead of NAME:START-END
     #[arg(short = 'N', long)]
     pub bed_names: bool,
+    /// How headers show the strand: rc ('/rc' after reverse-complemented pieces), no (nothing),
+    /// sign ('(+)' or '(-)' after every piece, as bedtools getfasta -s)
+    #[arg(long, value_enum, value_name = "HOW", default_value_t = MarkStrand::Rc)]
+    pub mark_strand: MarkStrand,
     /// Add N bases on both sides of each region (clipped at the ends, or wrapped with -c)
     #[arg(short = 'f', long, value_name = "N")]
     pub flank: Option<String>,
@@ -73,11 +79,25 @@ pub struct ExtractArgs {
     pub wrap: Wrap,
 }
 
+/// How a header shows that a piece is reverse-complemented (samtools faidx
+/// --mark-strand).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum MarkStrand {
+    /// '/rc' after reverse-complemented pieces
+    #[default]
+    Rc,
+    /// no mark
+    No,
+    /// '(+)' or '(-)' after every piece
+    Sign,
+}
+
 /// Options that change how every region is cut.
 #[derive(Clone, Copy, Default)]
 struct Opts {
     flank: u64,
     circular: bool,
+    mark: MarkStrand,
 }
 
 #[derive(Args, Debug)]
@@ -99,6 +119,10 @@ pub struct FaidxArgs {
     /// Reverse-complement extracted regions
     #[arg(short = 'i', long = "rc")]
     pub rc: bool,
+    /// How headers show the strand: rc ('/rc' after reverse-complemented regions), no, sign
+    /// ('(+)' or '(-)')
+    #[arg(long, value_enum, value_name = "HOW", default_value_t = MarkStrand::Rc)]
+    pub mark_strand: MarkStrand,
     #[command(flatten)]
     pub wrap: Wrap,
 }
@@ -296,7 +320,7 @@ fn parse_bed(path: &Path, rc_all: bool, names: bool, circular: bool) -> Result<V
 
 /// The output header for `req` cut at `[start, end)` of a sequence of `len`
 /// bases (`end` past `len` runs across the origin).
-fn header(req: &Req, name: &[u8], start: u64, end: u64, len: u64) -> Vec<u8> {
+fn header(req: &Req, name: &[u8], start: u64, end: u64, len: u64, mark: MarkStrand) -> Vec<u8> {
     let mut h = match &req.label {
         Some(l) => l.clone(),
         None if req.has_range => {
@@ -307,8 +331,11 @@ fn header(req: &Req, name: &[u8], start: u64, end: u64, len: u64) -> Vec<u8> {
         }
         None => name.to_vec(),
     };
-    if req.rc {
-        h.extend_from_slice(b"/rc");
+    match (mark, req.rc) {
+        (MarkStrand::Rc, true) => h.extend_from_slice(b"/rc"),
+        (MarkStrand::Sign, true) => h.extend_from_slice(b"(-)"),
+        (MarkStrand::Sign, false) => h.extend_from_slice(b"(+)"),
+        _ => {}
     }
     h
 }
@@ -360,7 +387,7 @@ fn clip(req: &Req, len: u64, o: Opts) -> Option<(u64, u64)> {
 
 /// Appends bases `[s, e)` of `seq` to `out`, running on from the start
 /// past the end (circular).
-fn cut(seq: &[u8], s: u64, e: u64, out: &mut Vec<u8>) {
+pub(crate) fn cut(seq: &[u8], s: u64, e: u64, out: &mut Vec<u8>) {
     let len = seq.len() as u64;
     if e <= len {
         out.extend_from_slice(&seq[s as usize..e as usize]);
@@ -412,6 +439,7 @@ pub fn extract(ctx: &Ctx, a: &ExtractArgs) -> Result<()> {
     let opts = Opts {
         flank: a.flank.as_deref().map(parse_pos).transpose()?.unwrap_or(0),
         circular: a.circular,
+        mark: a.mark_strand,
     };
     // the same cuts from every record
     let mut every: Vec<Req> = Vec::new();
@@ -574,7 +602,7 @@ fn run_indexed(
                     seq::revcomp(&mut buf);
                 }
                 let width = wrap.width.unwrap_or(e.line_bases as usize);
-                let h = header(req, &e.name, s, t, e.len);
+                let h = header(req, &e.name, s, t, e.len, o.mark);
                 pieces::fasta_into(&mut text, &h, &buf, width);
             }
             Ok((text, warnings))
@@ -635,7 +663,7 @@ fn cut_record(
             v.reverse();
         }
     }
-    Some((header(q, id, s, t, len), p, qp, width))
+    Some((header(q, id, s, t, len, o.mark), p, qp, width))
 }
 
 fn put_piece(out: &mut crate::io::output::Out, p: &Piece) -> std::io::Result<()> {
@@ -770,7 +798,11 @@ pub fn faidx(ctx: &Ctx, a: &FaidxArgs) -> Result<()> {
             .iter()
             .map(|r| parse_region(r, a.rc, false))
             .collect::<Result<Vec<_>>>()?;
-        return run(ctx, &a.fasta, reqs, Vec::new(), &a.wrap, Opts::default());
+        let o = Opts {
+            mark: a.mark_strand,
+            ..Opts::default()
+        };
+        return run(ctx, &a.fasta, reqs, Vec::new(), &a.wrap, o);
     }
     let entries = fai::build(&a.fasta, ctx.threads)?;
     if a.stdout {
@@ -838,6 +870,7 @@ mod tests {
         let fl = Opts {
             flank: 3,
             circular: false,
+            ..Opts::default()
         };
         let q = parse_region("x:5-10", false, false).unwrap();
         assert_eq!(clip(&q, 50, fl), Some((1, 13)));
@@ -847,6 +880,7 @@ mod tests {
         let c = Opts {
             flank: 0,
             circular: true,
+            ..Opts::default()
         };
         let q = parse_region("x:8-3", false, true).unwrap();
         assert_eq!(clip(&q, 10, c), Some((7, 13)));
@@ -856,6 +890,7 @@ mod tests {
         let cf = Opts {
             flank: 3,
             circular: true,
+            ..Opts::default()
         };
         assert_eq!(clip(&q, 10, cf), Some((8, 17)));
         // flanks that meet give the whole circle once
@@ -871,5 +906,17 @@ mod tests {
         assert_eq!(clip(&h, 10, lin), Some((0, 4)));
         assert_eq!(clip(&t, 10, lin), Some((6, 10)));
         assert!(short_tail(&t, 4) && !short_tail(&t, 5));
+    }
+
+    #[test]
+    fn strand_marks() {
+        let f = parse_region("x:2-4", false, false).unwrap();
+        let r = parse_region("x:2-4", true, false).unwrap();
+        let h = |q: &Req, m| String::from_utf8(header(q, b"x", 1, 4, 10, m)).unwrap();
+        assert_eq!(h(&r, MarkStrand::Rc), "x:2-4/rc");
+        assert_eq!(h(&f, MarkStrand::Rc), "x:2-4");
+        assert_eq!(h(&r, MarkStrand::No), "x:2-4");
+        assert_eq!(h(&r, MarkStrand::Sign), "x:2-4(-)");
+        assert_eq!(h(&f, MarkStrand::Sign), "x:2-4(+)");
     }
 }

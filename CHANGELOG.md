@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- `windows` (alias `sliding`): windows of `-W` bases every `-s` bases along each
+  sequence, as FASTA/FASTQ named `ID:START-END` or as BED (`--bed`, from the
+  `.fai` when there is one). The last window ends at the sequence end; `-F`
+  keeps only full-size windows, and `-c` runs windows across the origin of
+  circular sequences.
+- `extract` and `faidx`: `--mark-strand rc|no|sign` chooses how headers mark
+  reverse-complemented pieces: `/rc` (the default, as before), nothing, or
+  `(+)`/`(-)` on every piece, as `bedtools getfasta -s`.
+
 ## 0.4.0 (2026-11-28)
 
 A rewrite with its own FASTA/FASTQ parser and I/O; noodles is no longer used.

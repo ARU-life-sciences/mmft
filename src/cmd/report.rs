@@ -70,7 +70,7 @@ pub struct GapsArgs {
 }
 
 /// Lengths per record: from a fresh .fai if there is one, else by reading.
-fn lengths<F>(ctx: &Ctx, path: Option<&Path>, mut f: F) -> Result<()>
+pub(crate) fn lengths<F>(ctx: &Ctx, path: Option<&Path>, mut f: F) -> Result<()>
 where
     F: FnMut(&[u8], &[u8], u64) -> Result<()>,
 {

@@ -22,6 +22,7 @@ Examples:
   mmft wrap -w 60 asm.fa / mmft flatten asm.fa  multi-line / one-line FASTA
   mmft gaps asm.fa > gaps.bed                   N runs as BED
   mmft locate -p GAATTC genome.fa               motif hits (IUPAC ok, both strands) as BED
+  mmft windows -W 100k -s 50k asm.fa            100 kb windows every 50 kb (--bed for BED)
   mmft translate -T 5 mito_cds.fa               translate with genetic code 5
   mmft faidx genome.fa.gz                       build .fai (+ .gzi) like samtools
   mmft sort -o sorted.fa.gz asm.fa              longest first, written as BGZF
@@ -81,6 +82,9 @@ enum Cmd {
     Gaps(cmd::report::GapsArgs),
     /// Find motif occurrences (exact or IUPAC, both strands) as BED
     Locate(cmd::motif::LocateArgs),
+    /// Fixed-size windows along every sequence (sliding, overlapping or not), or as BED
+    #[command(visible_alias = "sliding")]
+    Windows(cmd::windows::WindowsArgs),
     /// Extract regions: NAME, NAME:START-END, BED, region file; random access via .fai/.gzi
     #[command(visible_alias = "subseq")]
     Extract(cmd::extract::ExtractArgs),
@@ -156,6 +160,7 @@ fn main() {
         Cmd::Comp(a) => report::comp(&ctx, a),
         Cmd::Gaps(a) => report::gaps(&ctx, a),
         Cmd::Locate(a) => motif::locate(&ctx, a),
+        Cmd::Windows(a) => windows::windows(&ctx, a),
         Cmd::Extract(a) => extract::extract(&ctx, a),
         Cmd::Faidx(a) => extract::faidx(&ctx, a),
         Cmd::Grep(a) => records::grep(&ctx, a),

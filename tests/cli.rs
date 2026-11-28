@@ -547,3 +547,60 @@ fn wrap_and_flatten() {
         "@r\nACGTACGT\n+\nIIIIIIII\n"
     );
 }
+
+#[test]
+fn windows_and_strand_marks() {
+    let d = dir("windows");
+    let f = d.join("w.fa");
+    fs::write(&f, ">a x\nACGTA\nCGTAC\n>b\nGGGCCC\n>e\n").unwrap();
+    // overlapping; the last window of each sequence ends at its end
+    assert_eq!(
+        ok(&["windows", "-W", "4", "-s", "3", "-w", "0", p(&f)]),
+        ">a:1-4\nACGT\n>a:4-7\nTACG\n>a:7-10\nGTAC\n>b:1-4\nGGGC\n>b:4-6\nCCC\n"
+    );
+    assert_eq!(
+        ok(&["sliding", "-W", "4", "-s", "3", "-F", "-w", "0", p(&f)]),
+        ">a:1-4\nACGT\n>a:4-7\nTACG\n>a:7-10\nGTAC\n>b:1-4\nGGGC\n"
+    );
+    // BED, and circular windows that extract -c reads back
+    assert_eq!(
+        ok(&["windows", "-W", "4", "--bed", p(&f)]),
+        "a\t0\t4\na\t4\t8\na\t8\t10\nb\t0\t4\nb\t4\t6\n"
+    );
+    let bed = d.join("w.bed");
+    fs::write(
+        &bed,
+        ok(&["windows", "-W", "4", "-s", "3", "-c", "--bed", p(&f)]),
+    )
+    .unwrap();
+    assert!(fs::read_to_string(&bed).unwrap().ends_with("b\t3\t7\n"));
+    let circ = ok(&["windows", "-W", "4", "-s", "3", "-c", "-w", "0", p(&f)]);
+    assert!(circ.ends_with(">a:10-3\nCACG\n>b:1-4\nGGGC\n>b:4-1\nCCCG\n"));
+    assert_eq!(
+        ok(&["extract", "-c", "-w", "0", "-b", p(&bed), p(&f)]),
+        circ
+    );
+    // FASTQ in, FASTQ out
+    let (out, _, success) = run_stdin(
+        &["windows", "-W", "3", "-s", "2"],
+        Some(b"@r\nACGTA\n+\nABCDE\n"),
+    );
+    assert!(success);
+    assert_eq!(out, "@r:1-3\nACG\n+\nABC\n@r:3-5\nGTA\n+\nCDE\n");
+    // the strand mark on extracted pieces
+    fs::write(&bed, "a\t0\t3\tm\t0\t-\na\t0\t3\tp\t0\t+\n").unwrap();
+    let names = |mark: &str| -> String {
+        ok(&["extract", "-N", "--mark-strand", mark, "-b", p(&bed), p(&f)])
+            .lines()
+            .filter(|l| l.starts_with('>'))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(names("rc"), ">m/rc >p");
+    assert_eq!(names("no"), ">m >p");
+    assert_eq!(names("sign"), ">m(-) >p(+)");
+    assert_eq!(
+        ok(&["faidx", "-i", "--mark-strand", "no", p(&f), "a:1-3"]),
+        ">a:1-3\nCGT\n"
+    );
+}

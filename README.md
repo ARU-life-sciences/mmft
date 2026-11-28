@@ -90,8 +90,9 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `telomere` | telomeric repeat counts at each end (known motifs or `-m`) |
 | `skew` | GC skew and cumulative skew in windows |
 | **Records** | |
-| `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc`; `-f N` flanks, `-e N` the first and last N bases of each sequence, `-c` circular (regions across the origin); FASTQ keeps qualities |
+| `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc` (`--mark-strand rc\|no\|sign` sets the header mark); `-f N` flanks, `-e N` the first and last N bases of each sequence, `-c` circular (regions across the origin); FASTQ keeps qualities |
 | `faidx` (`index`) | write a samtools-compatible `.fai` (+ `.gzi` for BGZF); with regions, extract them |
+| `windows` (`sliding`) | windows of `-W N` bases every `-s N` (overlapping or not) as sequences, or `--bed`; `-F` full-size only, `-c` circular (across the origin); FASTQ keeps qualities |
 | `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
 | `filter`, `regex` | shorthands for `grep -f` and `grep -r` |
 | `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`), FASTQ to FASTA (`-a`) |
@@ -139,7 +140,7 @@ Options shared by every command:
   `faidx` leaves empty sequences out of the `.fai`.
 - A `>` only starts a record at the beginning of a line.
 - **FASTQ** in gives FASTQ out from the record commands (`grep`, `head`, `seq`,
-  `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`);
+  `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`, `windows`);
   qualities follow cuts and reverse complements. `seq -a` writes FASTA.
 - **GenBank/EMBL** records become `>ACCESSION.VERSION DEFINITION` with the
   sequence uppercased (as Biopython and NCBI write them). They can't be
@@ -147,7 +148,13 @@ Options shared by every command:
 - **Circular coordinates:** with `extract -c`, a region may cross the origin as
   `START-END` with START after END (`ctg:150000-200`) or with END past the
   length (`ctg:154000-154600`, the GFF convention); headers use the first
-  form. `locate --circular` gives such hits a BED end past the length.
+  form. `locate --circular` and `windows -c --bed` give such regions a BED end
+  past the length, which `extract -c -b` reads back.
+- **Strand marks:** reverse-complemented pieces from `extract` and `faidx` get
+  `/rc` after the name, as in samtools. `--mark-strand no` leaves names bare
+  (handy with `-N`), and `--mark-strand sign` adds `(+)` or `(-)` to every
+  piece, so `extract -b x.bed -N --mark-strand sign` names records as
+  `bedtools getfasta -nameOnly -s` does.
 - `grep -p/-f` stops reading a file once every requested ID has been found,
   because IDs are assumed unique.
 
@@ -158,6 +165,8 @@ mmft stats asm.fa.gz                          # contiguity, gaps, GC, masking
 mmft len asm.fa.gz | sort -k2,2nr | head -5   # five longest sequences
 mmft extract asm.fa.gz chr1:1-1000 chrM       # regions, fast with .fai/.gzi
 mmft extract -b genes.bed -N genome.fa        # BED regions named by column 4
+mmft windows -W 100k -s 50k asm.fa.gz         # 100 kb windows every 50 kb (seqkit sliding)
+mmft windows -W 10k --bed asm.fa.gz           # the same as BED, from the .fai alone
 mmft grep -f ids.txt -v reads.fq.gz           # drop listed reads (FASTQ stays FASTQ)
 mmft seq -m 1000 -i -w 0 asm.fa               # >= 1 kb, bare IDs, one line each
 mmft wrap asm.fa > wrapped.fa                 # 60 bases per line (-w 80 for 80)

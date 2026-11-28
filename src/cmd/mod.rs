@@ -7,6 +7,7 @@ pub mod pieces;
 pub mod records;
 pub mod reorder;
 pub mod report;
+pub mod windows;
 
 use crate::io::fasta::Reader;
 use crate::io::input::{self, Inputs};
