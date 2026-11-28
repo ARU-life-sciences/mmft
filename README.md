@@ -1,8 +1,8 @@
 # mmft: a minimal, fast FASTA toolkit
 
-`mmft` does the everyday FASTA jobs — lengths, assembly stats, pulling out
-regions or records, renaming, translating — as one small static binary that is
-usually limited by how fast the disk can deliver bytes.
+`mmft` started as my minimal fasta toolkit; now it's about as fast as it can
+be (e.g. than `seqkit` and `samtools` for equivalent tasks), having
+been aggressively optimised. In short, `mmft`:
 
 - Reads FASTA (and 4-line FASTQ) from files or stdin, **plain, gzip or BGZF**,
   detected from the bytes rather than the file name.
@@ -13,7 +13,7 @@ usually limited by how fast the disk can deliver bytes.
   needs, even inside a `.fa.gz`.
 - Writes **BGZF** when the output name ends in `.gz`, so output can be indexed
   with `mmft faidx` or `samtools faidx`.
-- Output is tab-separated (or BED); `| head` is not an error.
+- Output is tab-separated (or BED). 
 
 ## Install
 
@@ -163,15 +163,6 @@ breaking changes are:
 - `reverse` complements IUPAC codes (R↔Y, K↔M, …), and `telomere` matches
   soft-masked repeats.
 - Sequence output keeps the input's line width.
-
-Fixed along the way:
-
-- `min` could panic on empty sequences.
-- A lone `\r` inside a sequence was left out of lengths but kept in the
-  sequence written out; every `\r` is now treated as a line break.
-- `split` named `.fasta` inputs wrongly.
-- `trans` lost frame labels on records without descriptions.
-- Errors on stdin were silently treated as end of input.
 
 ## License
 
