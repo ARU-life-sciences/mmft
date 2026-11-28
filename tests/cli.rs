@@ -604,3 +604,95 @@ fn windows_and_strand_marks() {
         ">a:1-3\nCGT\n"
     );
 }
+
+#[test]
+fn mask_and_dust() {
+    let (d, f) = fixture("mask");
+    let bed = d.join("m.bed");
+    fs::write(&bed, "s1\t2\t6\ns2\t0\t3\ns2\t14\t20\nnope\t0\t1\n").unwrap();
+    let (out, err, success) = run(&["mask", "-b", p(&bed), p(&f)]);
+    assert!(success);
+    assert_eq!(
+        out,
+        ">s1 first seq\nACgtacGTNNNNacgtac\nGG\n>s2\ntttTGGGGCCCCAAaa\n>s3 third\nATGGCCTAA\n>s1dup dup of s1\nACGTACGTNNNNacgtacGG\n"
+    );
+    assert!(err.contains("1 BED region(s) run past") && err.contains("1 sequence(s) in the BED"));
+    let hard = ok(&["mask", "-b", p(&bed), "--hard", "-w", "0", p(&f)]);
+    assert!(hard.starts_with(">s1 first seq\nACNNNNGTNNNNacgtacGG\n>s2\nNNNTGGGGCCCCAANN\n"));
+    let inv = ok(&["mask", "-v", "-b", p(&bed), "--char", "x", p(&f)]);
+    assert!(inv.starts_with(
+        ">s1 first seq\nxxGTACxxxxxxxxxxxx\nxx\n>s2\nTTTxxxxxxxxxxxAA\n>s3 third\nxxxxxxxxx\n"
+    ));
+    assert_eq!(
+        ok(&["mask", "--lower", "--hard", p(&f)]).lines().nth(1),
+        Some("ACGTACGTNNNNNNNNNN")
+    );
+    assert!(!run(&["mask", "--lower", p(&f)]).2);
+    // DUST: BED, and soft/hard masking that keeps the line layout
+    let s = b"ACGTTGCAAGCTAGCTAGGATCGATCGTAGCTAGCTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGATCGTAGCTAGCTAGCATCGATCGTAGCTAGCTAGCTAG";
+    let wrap = |s: &[u8]| -> String {
+        s.chunks(10)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap() + "\n")
+            .collect()
+    };
+    let lc = d.join("lc.fa");
+    fs::write(&lc, format!(">a\n{}>b\n{}\n", wrap(s), "c".repeat(100))).unwrap();
+    assert_eq!(ok(&["dust", p(&lc)]), "a\t36\t96\nb\t0\t100\n");
+    let mut m = s.to_vec();
+    m[36..96].make_ascii_lowercase();
+    let soft = ok(&["dust", "-m", p(&lc)]);
+    assert_eq!(soft, format!(">a\n{}>b\n{}\n", wrap(&m), "c".repeat(100)));
+    assert_eq!(ok(&["-j", "1", "dust", "-m", p(&lc)]), soft);
+    let bedf = d.join("d.bed");
+    fs::write(&bedf, ok(&["dust", p(&lc)])).unwrap();
+    assert_eq!(ok(&["mask", "-b", p(&bedf), p(&lc)]), soft);
+    assert!(
+        ok(&["dust", "--hard", "-w", "0", p(&lc)]).ends_with(&format!("\n{}\n", "N".repeat(100)))
+    );
+    // FASTQ: qualities kept
+    let (out, _, success) = run_stdin(
+        &["dust", "-m", "--hard"],
+        Some(format!("@r\n{}CGTTAG\n+\n{}\n", "A".repeat(40), "I".repeat(46)).as_bytes()),
+    );
+    assert!(success);
+    assert_eq!(
+        out,
+        format!("@r\n{}CGTTAG\n+\n{}\n", "N".repeat(40), "I".repeat(46))
+    );
+    assert!(!run(&["dust", "-W", "2", p(&lc)]).2);
+}
+
+/// FASTQ reports read chunks in parallel: they must match a count by hand,
+/// from a file, BGZF and stdin, with quality lines starting with '@'.
+#[test]
+fn fastq_reports_in_chunks() {
+    let d = dir("fqchunks");
+    let fq = d.join("r.fq");
+    let mut text = String::new();
+    let (mut lens, mut n_total) = (String::new(), 0usize);
+    for i in 0..40_000usize {
+        let n = 50 + i % 151;
+        let s: String = (0..n)
+            .map(|k| ['A', 'C', 'G', 'T', 'N'][(i * 7 + k * 3) % 5])
+            .collect();
+        let q: String = (0..n).map(|k| if k % 7 == 0 { '@' } else { '+' }).collect();
+        text += &format!("@read{i} x\n{s}\n+\n{q}\n");
+        lens += &format!("read{i}\t{n}\n");
+        n_total += n;
+    }
+    fs::write(&fq, &text).unwrap();
+    let gz = d.join("r.fq.gz");
+    ok(&["seq", "-o", p(&gz), p(&fq)]);
+    for j in ["1", "4"] {
+        assert_eq!(ok(&["-j", j, "len", "--no-index", p(&fq)]), lens);
+        assert_eq!(ok(&["-j", j, "len", "--no-index", p(&gz)]), lens);
+        let (out, _, success) = run_stdin(&["-j", j, "len"], Some(text.as_bytes()));
+        assert!(success);
+        assert_eq!(out, lens);
+        let num = ok(&["-j", j, "num", p(&fq)]);
+        assert!(num.contains(&format!("\t40000\t{n_total}")), "{num}");
+    }
+    // a malformed record far into the file is still an error
+    fs::write(&fq, text.clone() + "@bad\nACGT\n+\nIII\n").unwrap();
+    assert!(!run(&["len", p(&fq)]).2);
+}

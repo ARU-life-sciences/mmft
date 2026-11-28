@@ -31,7 +31,7 @@ cargo install --path .
 on an 8-thread share of a shared farm node, compared with mmft 0.3.2, seqkit
 2.10 and samtools 1.21:
 
-| task | mmft 0.4 | mmft 0.3.2 | seqkit / samtools |
+| task | mmft | mmft 0.3.2 | seqkit / samtools / others |
 |---|---:|---:|---:|
 | lengths, plain FASTA | 0.03 s | 0.96 s | 0.72 s (`seqkit fx2tab -nl`) |
 | assembly stats, plain FASTA | 0.04 s | 4.2 s | 4.1 s (`seqkit stats -a`) |
@@ -46,10 +46,15 @@ on an 8-thread share of a shared farm node, compared with mmft 0.3.2, seqkit
 | regex on headers | 0.14 s | 0.94 s | |
 | sort by length | 0.19 s | | |
 | remove duplicate sequences | 0.36 s | | |
+| low-complexity regions (DUST) | 5.5 s | | 95 s (`sdust`), 126 s (`dustmasker`) |
+| soft-mask 845k BED regions | 0.81 s | | 3.9 s (`bedtools maskfasta -soft`) |
 
 On a 14 Gb genome stored as a 4.5 GB BGZF release on Lustre (`dmAdoAnnu1`),
 `mmft -j 8 stats` takes 4.9 s using 118 MB of memory. With its index,
 `mmft len` takes 0.05 s and extracting 1 Mb from the middle takes 0.1 s.
+
+On 8 million 150 bp reads (a 2.6 GB FASTQ), `stats` takes 0.8 s (4.1 s in
+0.4.0), `comp` 3.1 s (10.7 s) and `dust` 7.9 s (`sdust`: 139 s).
 
 Where the speed comes from:
 
@@ -57,7 +62,9 @@ Where the speed comes from:
   `stats`, `gc`, `comp`, `gaps`, `faidx`) cut the input into chunks at
   arbitrary bytes, summarise each chunk on its own, and stitch the
   summaries into records; for BGZF this happens in the threads that inflate
-  the blocks. Sequence transforms (`seq`, `reverse`, `translate`, `locate`)
+  the blocks. FASTQ chunks are parsed record by record from a guessed first
+  record, and the merge checks every guess, so a wrong one costs time, never
+  results. Sequence transforms (`seq`, `reverse`, `translate`, `locate`)
   cut records into 1 MiB pieces, so even one chromosome is spread over
   every core, and are written in order.
 - The parser finds records with SIMD and hands out slices of its buffer
@@ -86,6 +93,7 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `gc` | GC fraction per record |
 | `comp` | per record: length, A C G T N other, GC%, soft-masked % |
 | `gaps` | N runs as BED (`-m` minimum length) |
+| `dust` | low-complexity regions (symmetric DUST, sdust's algorithm; `-W 64 -t 20`) as BED, or the sequences soft-masked (`-m`) or hard-masked (`--hard`) |
 | `locate` | motif hits as BED6, both strands, IUPAC codes, overlapping; `-c` counts; `--circular` also across the origin |
 | `telomere` | telomeric repeat counts at each end (known motifs or `-m`) |
 | `skew` | GC skew and cumulative skew in windows |
@@ -93,6 +101,7 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc` (`--mark-strand rc\|no\|sign` sets the header mark); `-f N` flanks, `-e N` the first and last N bases of each sequence, `-c` circular (regions across the origin); FASTQ keeps qualities |
 | `faidx` (`index`) | write a samtools-compatible `.fai` (+ `.gzi` for BGZF); with regions, extract them |
 | `windows` (`sliding`) | windows of `-W N` bases every `-s N` (overlapping or not) as sequences, or `--bed`; `-F` full-size only, `-c` circular (across the origin); FASTQ keeps qualities |
+| `mask` | mask BED regions (`-b`), or the soft-masked bases (`--lower`): lowercase, or `--hard` N (`--char C`); `-v` masks the rest; keeps the line layout; FASTQ keeps qualities |
 | `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
 | `filter`, `regex` | shorthands for `grep -f` and `grep -r` |
 | `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`), FASTQ to FASTA (`-a`) |
@@ -140,7 +149,8 @@ Options shared by every command:
   `faidx` leaves empty sequences out of the `.fai`.
 - A `>` only starts a record at the beginning of a line.
 - **FASTQ** in gives FASTQ out from the record commands (`grep`, `head`, `seq`,
-  `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`, `windows`);
+  `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`, `windows`,
+  `mask`, `dust -m`);
   qualities follow cuts and reverse complements. `seq -a` writes FASTA.
 - **GenBank/EMBL** records become `>ACCESSION.VERSION DEFINITION` with the
   sequence uppercased (as Biopython and NCBI write them). They can't be
@@ -155,6 +165,11 @@ Options shared by every command:
   (handy with `-N`), and `--mark-strand sign` adds `(+)` or `(-)` to every
   piece, so `extract -b x.bed -N --mark-strand sign` names records as
   `bedtools getfasta -nameOnly -s` does.
+- **DUST:** on A/C/G/T, `dust` finds exactly sdust's intervals, which are also
+  dustmasker's. Any other base (N, IUPAC) ends a stretch: sdust's window runs
+  on across gaps and can mask up to 64 bases of ordinary sequence after one,
+  and dustmasker counts ambiguity codes as bases (so it masks most N runs).
+  On fMasArm1, everything else dustmasker masks is the same.
 - `grep -p/-f` stops reading a file once every requested ID has been found,
   because IDs are assumed unique.
 
@@ -168,6 +183,8 @@ mmft extract -b genes.bed -N genome.fa        # BED regions named by column 4
 mmft windows -W 100k -s 50k asm.fa.gz         # 100 kb windows every 50 kb (seqkit sliding)
 mmft windows -W 10k --bed asm.fa.gz           # the same as BED, from the .fai alone
 mmft grep -f ids.txt -v reads.fq.gz           # drop listed reads (FASTQ stays FASTQ)
+mmft dust asm.fa > dust.bed                   # low-complexity regions (sdust, dustmasker)
+mmft mask -b repeats.bed --hard asm.fa        # hard-mask repeats; --lower --hard: soft to N
 mmft seq -m 1000 -i -w 0 asm.fa               # >= 1 kb, bare IDs, one line each
 mmft wrap asm.fa > wrapped.fa                 # 60 bases per line (-w 80 for 80)
 mmft flatten asm.fa.gz | paste - - | head     # one line each: ID and sequence side by side

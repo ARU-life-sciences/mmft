@@ -10,6 +10,18 @@
 - `extract` and `faidx`: `--mark-strand rc|no|sign` chooses how headers mark
   reverse-complemented pieces: `/rc` (the default, as before), nothing, or
   `(+)`/`(-)` on every piece, as `bedtools getfasta -s`.
+- `dust`: low-complexity regions by symmetric DUST (sdust's algorithm, window
+  64, threshold 20), as BED or as soft- (`-m`) or hard-masked (`--hard`)
+  sequences. On A/C/G/T the intervals are sdust's and dustmasker's; a base
+  other than A/C/G/T ends a stretch (sdust carries its window across gaps). Big
+  sequences are split over all threads.
+- `mask`: masks BED regions or the soft-masked bases (`--lower`), soft
+  (lowercase) or hard (`--hard`, `--char C`), or everything else (`-v`),
+  keeping the line layout; FASTQ keeps its qualities.
+- FASTQ reports (`len`, `num`, `stats`, `gc`, `comp`, `gaps`) read the input in
+  parallel chunks like FASTA: 3-5x faster on plain and BGZF FASTQ.
+- `gc`, `comp` and other tables print decimals without Rust's formatting
+  machinery (same digits): `comp` on 8M reads takes 3.1 s instead of 10.7 s.
 
 ## 0.4.0 (2026-11-28)
 

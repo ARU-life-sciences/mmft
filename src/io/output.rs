@@ -159,10 +159,14 @@ impl Out {
         self.put(b.format(n).as_bytes())
     }
 
-    /// Writes a float with `prec` decimals.
+    /// Writes a float with `prec` decimals, as `{x:.prec$}` does.
     #[inline]
     pub fn float(&mut self, x: f64, prec: usize) -> io::Result<()> {
-        write!(self, "{x:.prec$}")
+        let mut b = [0u8; 64];
+        match fixed(x, prec, &mut b) {
+            Some(n) => self.put(&b[..n]),
+            None => write!(self, "{x:.prec$}"),
+        }
     }
 
     /// Writes a record from a clean (newline-free) sequence, wrapped at
@@ -307,5 +311,129 @@ impl Write for Out {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_buf()
+    }
+}
+
+/// Writes `x` with `prec` decimals into `b` exactly as `format!("{x:.prec$}")`
+/// does (the exact binary value, rounded half to even), several times
+/// faster; returns the length, or None for what it leaves to `format!`
+/// (not finite, more than 9 decimals, beyond about 1e19).
+fn fixed(x: f64, prec: usize, b: &mut [u8; 64]) -> Option<usize> {
+    if !x.is_finite() || prec > 9 {
+        return None;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1 << 52) - 1);
+    // x = m * 2^e
+    let (m, e) = if exp == 0 {
+        (frac, -1074)
+    } else {
+        (frac | 1 << 52, exp - 1075)
+    };
+    let scale = 10u128.pow(prec as u32);
+    let ms = m as u128 * scale; // < 2^83
+    let q = if e >= 0 {
+        if e > 40 {
+            return None;
+        }
+        ms << e
+    } else if e <= -100 {
+        0 // below half a unit of the last decimal
+    } else {
+        let k = (-e) as u32;
+        let (q, r, half) = (ms >> k, ms & ((1u128 << k) - 1), 1u128 << (k - 1));
+        q + (r > half || (r == half && q & 1 == 1)) as u128
+    };
+    let (int, dec) = match u64::try_from(q) {
+        Ok(q) => (q / scale as u64, q % scale as u64),
+        Err(_) => (u64::try_from(q / scale).ok()?, (q % scale) as u64),
+    };
+    let mut n = 0;
+    if bits >> 63 == 1 {
+        b[0] = b'-';
+        n = 1;
+    }
+    let mut num = itoa::Buffer::new();
+    let s = num.format(int).as_bytes();
+    b[n..n + s.len()].copy_from_slice(s);
+    n += s.len();
+    if prec > 0 {
+        b[n] = b'.';
+        let s = num.format(dec).as_bytes();
+        b[n + 1..n + 1 + prec - s.len()].fill(b'0');
+        b[n + 1 + prec - s.len()..n + 1 + prec].copy_from_slice(s);
+        n += 1 + prec;
+    }
+    Some(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixed;
+
+    fn check(x: f64) {
+        let mut b = [0u8; 64];
+        for prec in 0..=9 {
+            let want = format!("{x:.prec$}");
+            match fixed(x, prec, &mut b) {
+                Some(n) => assert_eq!(std::str::from_utf8(&b[..n]).unwrap(), want, "{x:e} .{prec}"),
+                None => assert!(x.abs() > 1e18 || !x.is_finite(), "{x:e} .{prec}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_matches_format() {
+        for x in [
+            0.0,
+            -0.0,
+            0.5,
+            1.5,
+            2.5,
+            -2.5,
+            0.125,
+            0.375,
+            12.125,
+            99.995,
+            99.9951,
+            1e-5,
+            5e-10,
+            4.9999999e-10,
+            0.00049999,
+            1e18,
+            1.8e19,
+            1e300,
+            5e-324,
+            f64::MIN_POSITIVE,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            100.0,
+            2.0f64.powi(62),
+            2.0f64.powi(64),
+        ] {
+            check(x);
+        }
+        // exact ties at every precision, and ratios as the reports print them
+        for j in 1..40 {
+            for k in 0..64u64 {
+                check(k as f64 / 2f64.powi(j));
+                check(100.0 * k as f64 / 2f64.powi(j));
+            }
+        }
+        let mut s = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..50_000 {
+            let (a, b) = (next() % 1_000_000_007, next() % 1_000_000_007 + 1);
+            check(a.min(b) as f64 / b as f64);
+            check(100.0 * a as f64 / b as f64);
+            check(f64::from_bits(next()));
+        }
     }
 }

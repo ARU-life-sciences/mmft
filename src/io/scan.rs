@@ -9,8 +9,9 @@
 //! first partial line, the sequence before its first header, and every
 //! record that starts in it. The summaries are then stitched together in
 //! order (`Merger`), joining sequences, headers and N runs that cross chunk
-//! boundaries. FASTQ and inputs that don't start with `>` go through the
-//! ordinary reader instead, with the same results.
+//! boundaries. FASTQ is chunked the same way, but its records are parsed
+//! whole (see `FqMerger`). Inputs that start with neither `>` nor `@` go
+//! through the ordinary reader instead, with the same results.
 
 use super::bgzf;
 use super::fasta::Reader;
@@ -20,6 +21,7 @@ use anyhow::{bail, Context, Result};
 use memchr::memchr;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::Path;
 
 /// What to compute per record (the length always is).
@@ -271,7 +273,7 @@ fn scan_chunk(d: &[u8], at_line_start: bool, want: Want) -> ChunkSum {
     cs
 }
 
-/// Not FASTA from its first byte: use the ordinary reader instead.
+/// Not FASTA or FASTQ from its first byte: use the ordinary reader instead.
 #[derive(Debug)]
 struct Fallback;
 
@@ -283,6 +285,20 @@ impl std::fmt::Display for Fallback {
 
 impl std::error::Error for Fallback {}
 
+/// One format's chunked scan: `scan` summarises a chunk on a worker (`ls`:
+/// whether the chunk is known to start a line), and `push` takes the
+/// summaries in stream order, with their chunks.
+trait Scan {
+    type Sum: Send;
+    /// What to take `ls` to be for BGZF jobs, whose first byte may or may
+    /// not start a line.
+    const ASSUME_LS: bool;
+    fn scan(want: Want, d: &[u8], ls: bool) -> Self::Sum;
+    fn push(&mut self, s: Self::Sum, d: &[u8]) -> Result<()>;
+    /// After the last chunk.
+    fn finish(&mut self) -> Result<()>;
+}
+
 struct Acc {
     head: Vec<u8>,
     open: bool,
@@ -290,7 +306,7 @@ struct Acc {
     seg: Seg,
 }
 
-/// Stitches chunk summaries together, in order, into records.
+/// Stitches FASTA chunk summaries together, in order, into records.
 struct Merger<F> {
     want: Want,
     cur: Option<Acc>,
@@ -326,6 +342,15 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Merger<F> {
             })?;
         }
         Ok(())
+    }
+}
+
+impl<F: FnMut(&RecInfo) -> Result<()>> Scan for Merger<F> {
+    type Sum = ChunkSum;
+    const ASSUME_LS: bool = true;
+
+    fn scan(want: Want, d: &[u8], ls: bool) -> ChunkSum {
+        scan_chunk(d, ls, want)
     }
 
     fn push(&mut self, mut cs: ChunkSum, d: &[u8]) -> Result<()> {
@@ -377,6 +402,271 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Merger<F> {
         }
         Ok(())
     }
+
+    fn finish(&mut self) -> Result<()> {
+        self.emit()
+    }
+}
+
+// FASTQ. A record can't be found from an arbitrary byte, as a quality line
+// may start with '@'. So each chunk's worker guesses where its first record
+// starts (an '@' line two lines before a '+' line) and parses the records
+// from there; the merge checks the guess by parsing, in order, the bytes
+// before it (the previous chunk's unfinished record and this chunk's start),
+// and parses the chunk itself if the guess was wrong. Results never depend
+// on the guess, only speed does. Records are read as the sequential reader
+// reads them (4-line FASTQ, blank lines allowed between records).
+
+/// What stopped a FASTQ parse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FqStop {
+    /// every byte used
+    Done,
+    /// a record runs past the end
+    More,
+    /// malformed input, at a byte
+    Bad(FqBad, usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FqBad {
+    /// a record starts with this byte, not '@'
+    Start(u8),
+    NoPlus,
+    Truncated,
+    NoQual,
+    Lengths,
+}
+
+fn fq_error(bad: FqBad, at: u64) -> anyhow::Error {
+    match bad {
+        FqBad::Start(c) => {
+            anyhow::anyhow!(
+                "malformed record: expected '@' at byte {at}, found {:?}",
+                c as char
+            )
+        }
+        FqBad::NoPlus => {
+            anyhow::anyhow!("malformed FASTQ at byte {at} (only 4-line FASTQ is supported)")
+        }
+        FqBad::Truncated => anyhow::anyhow!("truncated FASTQ record at byte {at}"),
+        FqBad::NoQual => anyhow::anyhow!("truncated FASTQ record at byte {at} (no quality line)"),
+        FqBad::Lengths => {
+            anyhow::anyhow!("FASTQ record at byte {at}: sequence and quality lengths differ")
+        }
+    }
+}
+
+/// Parses whole FASTQ records from the start of `b`, which is at a record
+/// start (or blank lines before one), calling `rec(header, sequence line)`
+/// (ranges in `b`) for each. Returns the bytes used and why it stopped;
+/// with `eof` a record cut short by the end is malformed, not `More`.
+fn fq_parse<E>(
+    b: &[u8],
+    eof: bool,
+    mut rec: impl FnMut(Range<usize>, Range<usize>) -> Result<(), E>,
+) -> Result<(usize, FqStop), E> {
+    let nl = |from: usize| memchr(b'\n', &b[from..]).map(|k| from + k);
+    let mut i = 0;
+    loop {
+        while i < b.len() && matches!(b[i], b'\n' | b'\r' | b' ' | b'\t') {
+            i += 1;
+        }
+        if i == b.len() {
+            return Ok((i, FqStop::Done));
+        }
+        let r = i;
+        let short = |bad| {
+            (
+                r,
+                if eof {
+                    FqStop::Bad(bad, r)
+                } else {
+                    FqStop::More
+                },
+            )
+        };
+        if b[r] != b'@' {
+            return Ok((r, FqStop::Bad(FqBad::Start(b[r]), r)));
+        }
+        let Some(h) = nl(r + 1) else {
+            return Ok(short(FqBad::Truncated));
+        };
+        let Some(s) = nl(h + 1) else {
+            return Ok(short(FqBad::Truncated));
+        };
+        match b.get(s + 1) {
+            None => return Ok(short(FqBad::Truncated)),
+            Some(b'+') => {}
+            Some(_) => return Ok((r, FqStop::Bad(FqBad::NoPlus, s + 1))),
+        }
+        let Some(p) = nl(s + 1) else {
+            return Ok(short(FqBad::NoQual));
+        };
+        let (q, next) = match nl(p + 1) {
+            Some(q) => (q, q + 1),
+            None if eof => (b.len(), b.len()),
+            None => return Ok((r, FqStop::More)),
+        };
+        let (sq, ql) = (&b[h + 1..s], &b[p + 1..q]);
+        if sq.len() - seq::count_byte(sq, b'\r') != ql.len() - seq::count_byte(ql, b'\r') {
+            return Ok((r, FqStop::Bad(FqBad::Lengths, r)));
+        }
+        let he = if h > r + 1 && b[h - 1] == b'\r' {
+            h - 1
+        } else {
+            h
+        };
+        rec(r + 1..he, h + 1..s)?;
+        i = next;
+    }
+}
+
+/// Where the first record starting in chunk `d` probably is: an '@' at a
+/// line start whose line + 2 starts with '+'. None if no such line can be
+/// checked inside the chunk.
+fn fq_guess(d: &[u8], ls: bool) -> Option<usize> {
+    let nl = |from: usize| memchr(b'\n', &d[from..]).map(|k| from + k);
+    let next = |from: usize| memchr::memmem::find(&d[from..], b"\n@").map(|k| from + k + 1);
+    let mut p = if ls && d.first() == Some(&b'@') {
+        0
+    } else {
+        next(0)?
+    };
+    loop {
+        let s = nl(nl(p)? + 1)?;
+        match d.get(s + 1)? {
+            b'+' => return Some(p),
+            _ => p = next(p)?,
+        }
+    }
+}
+
+/// A record parsed by a worker.
+struct FqRec {
+    /// in `FqSum::heads`
+    head: Range<usize>,
+    /// first sequence byte, in the chunk
+    seq: usize,
+    seg: Seg,
+}
+
+/// Summary of a FASTQ chunk: the records from the guessed first record
+/// start up to the first that runs past the chunk (or is malformed).
+#[derive(Default)]
+struct FqSum {
+    guess: Option<usize>,
+    /// end of the parsed records
+    end: usize,
+    heads: Vec<u8>,
+    recs: Vec<FqRec>,
+}
+
+fn fq_chunk(d: &[u8], ls: bool, want: Want) -> FqSum {
+    let mut c = FqSum::default();
+    let Some(k) = fq_guess(d, ls) else {
+        return c;
+    };
+    let (heads, recs) = (&mut c.heads, &mut c.recs);
+    let (used, _) = fq_parse::<std::convert::Infallible>(&d[k..], false, |h, s| {
+        let mut seg = Seg::default();
+        seg.add(&d[k + s.start..k + s.end], want);
+        let at = heads.len();
+        heads.extend_from_slice(&d[k + h.start..k + h.end]);
+        recs.push(FqRec {
+            head: at..heads.len(),
+            seq: k + s.start,
+            seg,
+        });
+        Ok(())
+    })
+    .unwrap_or_else(|e| match e {});
+    c.guess = Some(k);
+    c.end = k + used;
+    c
+}
+
+/// Stitches FASTQ chunk summaries together, in order.
+struct FqMerger<F> {
+    want: Want,
+    /// bytes not yet parsed, from a record start
+    carry: Vec<u8>,
+    /// stream offset of carry[0]
+    off: u64,
+    f: F,
+}
+
+impl<F: FnMut(&RecInfo) -> Result<()>> FqMerger<F> {
+    fn new(want: Want, f: F) -> Self {
+        FqMerger {
+            want,
+            carry: Vec::new(),
+            off: 0,
+            f,
+        }
+    }
+
+    /// Passes on the whole records at the start of `carry` and drops them.
+    fn drain(&mut self, eof: bool) -> Result<()> {
+        let (want, off, carry, f) = (self.want, self.off, &self.carry, &mut self.f);
+        let (used, stop) = fq_parse(carry, eof, |h, s| {
+            let mut seg = Seg::default();
+            seg.add(&carry[s.clone()], want);
+            f(&RecInfo {
+                head: &carry[h],
+                len: seg.bases,
+                comp: &seg.comp,
+                runs: &seg.runs,
+                offset: off + s.start as u64,
+                lines: &seg.lines,
+            })
+        })?;
+        if let FqStop::Bad(bad, at) = stop {
+            return Err(fq_error(bad, off + at as u64));
+        }
+        self.carry.drain(..used);
+        self.off += used as u64;
+        Ok(())
+    }
+}
+
+impl<F: FnMut(&RecInfo) -> Result<()>> Scan for FqMerger<F> {
+    type Sum = FqSum;
+    const ASSUME_LS: bool = false;
+
+    fn scan(want: Want, d: &[u8], ls: bool) -> FqSum {
+        fq_chunk(d, ls, want)
+    }
+
+    fn push(&mut self, c: FqSum, d: &[u8]) -> Result<()> {
+        let d_off = self.off + self.carry.len() as u64;
+        let k = c.guess.unwrap_or(d.len());
+        // the bytes before the guess must be whole records
+        self.carry.extend_from_slice(&d[..k]);
+        self.drain(false)?;
+        if c.guess.is_some() && self.carry.is_empty() {
+            for r in &c.recs {
+                (self.f)(&RecInfo {
+                    head: &c.heads[r.head.clone()],
+                    len: r.seg.bases,
+                    comp: &r.seg.comp,
+                    runs: &r.seg.runs,
+                    offset: d_off + r.seq as u64,
+                    lines: &r.seg.lines,
+                })?;
+            }
+            self.carry.extend_from_slice(&d[c.end..]);
+            self.off = d_off + c.end as u64;
+            return Ok(());
+        }
+        // a wrong guess, or none: parse the chunk here
+        self.carry.extend_from_slice(&d[k..]);
+        self.drain(false)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.drain(true)
+    }
 }
 
 /// Calls `f` for every record of `path` (`None`/`-` = stdin), in order,
@@ -393,7 +683,7 @@ where
     sequential(input::open_reader(path, threads)?, want, f)
 }
 
-/// The ordinary reader (FASTQ, odd starts).
+/// The ordinary reader (odd starts, GenBank/EMBL).
 fn sequential<F>(mut r: Reader, want: Want, mut f: F) -> Result<()>
 where
     F: FnMut(&RecInfo) -> Result<()>,
@@ -417,11 +707,18 @@ where
     Ok(())
 }
 
+/// Where a parallel scan reads from.
+enum Source<'a> {
+    Map(&'a memmap2::Mmap),
+    Bgzf(File),
+    /// a stream, with its first chunk already read
+    Stream(Vec<u8>, Box<dyn Read + Send>),
+}
+
 fn parallel<F>(path: Option<&Path>, threads: usize, want: Want, f: F) -> Result<()>
 where
     F: FnMut(&RecInfo) -> Result<()>,
 {
-    let mut m = Merger::new(want, f);
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
         let file = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;
         match input::file_compression(p)? {
@@ -429,20 +726,16 @@ where
                 // Safety: read-only map; as elsewhere, the file is assumed
                 // not to be truncated while it is read.
                 if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
-                    if map.first() != Some(&b'>') {
-                        return Err(Fallback.into());
-                    }
-                    return mapped(&map, threads, &mut m).and_then(|_| m.emit());
+                    let first = map.first().copied();
+                    return by_format(Source::Map(&map), first, threads, want, f);
                 }
             }
             Compression::Bgzf => {
-                bgzf::par_map(
-                    Box::new(file),
-                    threads,
-                    |d| scan_chunk(d, true, want),
-                    |d, cs| m.push(cs, d),
-                )?;
-                return m.emit();
+                // the first block tells the format
+                let mut b = [0u8];
+                let n = flate2::read::GzDecoder::new(File::open(p)?).read(&mut b)?;
+                let first = (n == 1).then_some(b[0]);
+                return by_format(Source::Bgzf(file), first, threads, want, f);
             }
             _ => {}
         }
@@ -451,10 +744,48 @@ where
     let (mut src, _) = input::open(path, threads)?;
     let mut first = Vec::new();
     read_chunk(&mut src, &mut first)?;
-    if first.first() != Some(&b'>') {
+    let b = first.first().copied();
+    if !matches!(b, Some(b'>' | b'@')) {
         let r = Reader::new(Box::new(io::Cursor::new(first).chain(src)));
-        return sequential(r, want, |r| (m.f)(r));
+        return sequential(r, want, f);
     }
+    by_format(Source::Stream(first, src), b, threads, want, f)
+}
+
+/// Scans FASTA or FASTQ, from the first byte of the input.
+fn by_format<F>(src: Source, first: Option<u8>, threads: usize, want: Want, f: F) -> Result<()>
+where
+    F: FnMut(&RecInfo) -> Result<()>,
+{
+    match first {
+        Some(b'>') => run(src, threads, want, Merger::new(want, f)),
+        Some(b'@') => run(src, threads, want, FqMerger::new(want, f)),
+        _ => Err(Fallback.into()),
+    }
+}
+
+fn run<M: Scan>(src: Source, threads: usize, want: Want, mut m: M) -> Result<()> {
+    match src {
+        Source::Map(map) => mapped(map, threads, want, &mut m)?,
+        Source::Bgzf(file) => bgzf::par_map(
+            Box::new(file),
+            threads,
+            |d| M::scan(want, d, M::ASSUME_LS),
+            |d, s| m.push(s, d),
+        )?,
+        Source::Stream(first, src) => streamed(first, src, threads, want, &mut m)?,
+    }
+    m.finish()
+}
+
+/// A stream, in CHUNK reads (the first already made).
+fn streamed<M: Scan>(
+    first: Vec<u8>,
+    mut src: Box<dyn Read + Send>,
+    threads: usize,
+    want: Want,
+    m: &mut M,
+) -> Result<()> {
     let mut pending = Some(first);
     let mut prev = b'\n';
     // chunk buffers go back to the producer once merged
@@ -480,7 +811,7 @@ where
         },
         || (),
         |_, (d, ls)| {
-            let cs = scan_chunk(&d, ls, want);
+            let cs = M::scan(want, &d, ls);
             (d, cs)
         },
         |(d, cs)| {
@@ -488,8 +819,7 @@ where
             pool.lock().unwrap().push(d);
             Ok(())
         },
-    )?;
-    m.emit()
+    )
 }
 
 /// Replaces `v` with up to CHUNK bytes (fewer only at the end).
@@ -501,15 +831,11 @@ fn read_chunk(r: &mut dyn Read, v: &mut Vec<u8>) -> io::Result<()> {
 
 /// A memory-mapped plain file, in CHUNK pieces. Pages are handed back to
 /// the kernel once scanned, so memory stays small.
-fn mapped<F>(map: &memmap2::Mmap, threads: usize, m: &mut Merger<F>) -> Result<()>
-where
-    F: FnMut(&RecInfo) -> Result<()>,
-{
+fn mapped<M: Scan>(map: &memmap2::Mmap, threads: usize, want: Want, m: &mut M) -> Result<()> {
     #[cfg(unix)]
     let _ = map.advise(memmap2::Advice::Sequential);
     let n = map.len();
     let mut k = 0usize;
-    let want = m.want;
     crate::par::ordered(
         threads,
         move || -> Result<Option<(usize, usize)>> {
@@ -520,7 +846,7 @@ where
         || (),
         |_, (s, e)| {
             let ls = s == 0 || map[s - 1] == b'\n';
-            let cs = scan_chunk(&map[s..e], ls, want);
+            let cs = M::scan(want, &map[s..e], ls);
             #[cfg(unix)]
             // Safety: read-only file-backed map; dropped pages are re-read
             // from the page cache if touched again (by the merge).
@@ -593,6 +919,77 @@ mod tests {
                     }
                     m.emit().unwrap();
                     assert_eq!(got, want_v, "chunk size {size}, assumed {assume}");
+                }
+            }
+        }
+    }
+
+    fn chunked_fq(data: &[u8], want: Want, size: usize, known: bool) -> Result<Vec<Rec>> {
+        let mut got = vec![];
+        let mut m = FqMerger::new(want, |r: &RecInfo| {
+            got.push((
+                r.head.to_vec(),
+                r.len,
+                *r.comp,
+                r.runs.to_vec(),
+                r.offset,
+                r.lines.clone(),
+            ));
+            Ok(())
+        });
+        let mut prev = b'\n';
+        for c in data.chunks(size) {
+            let ls = known && prev == b'\n';
+            prev = c[c.len() - 1];
+            m.push(fq_chunk(c, ls, want), c)?;
+        }
+        m.finish()?;
+        drop(m);
+        Ok(got)
+    }
+
+    /// FASTQ cut at every chunk size gives the sequential reader's records,
+    /// and malformed FASTQ fails both ways.
+    #[test]
+    fn fastq_chunked_matches_sequential() {
+        let good: [&[u8]; 4] = [
+            b"@r1 desc\nACGT\n+\n@@@@\n@r2\r\nAC\r\n+r2\r\nI@\r\n\n\n@e\n\n+\n\n@r3\nNNAcgn\n+\n@+@+@+\n@last\nGT\n+\nII",
+            b"@a\nACGTNNNN\n+\n@III@III\n@b\nN\n+\n@\n@c\nAC\n+\n@@\n",
+            b"@x\n\n+\n\n",
+            b"@only\nACGT\n+\n+@+@\n",
+        ];
+        for data in good {
+            for want in [
+                Want::default(),
+                Want {
+                    comp: true,
+                    runs: true,
+                    lines: false,
+                },
+            ] {
+                let want_v = serial(data, want);
+                for size in 1..data.len() + 1 {
+                    for known in [false, true] {
+                        let got = chunked_fq(data, want, size, known).unwrap();
+                        assert_eq!(got, want_v, "chunk size {size}, line starts known {known}");
+                    }
+                }
+            }
+        }
+        let bad: [&[u8]; 6] = [
+            b"@a\nACGT\n+\nIII\n@b\nA\n+\nI\n",
+            b"@a\nACGT\nIIII\n",
+            b"@a\nACGT\n+\nIIII\nX\n",
+            b"@a\nAC\n+\nII\n@b\nACGT\n",
+            b"@a\nACGT\n+",
+            b"@a\nAC\n+\nII\n@b",
+        ];
+        for data in bad {
+            let r = Reader::new(Box::new(io::Cursor::new(data.to_vec())));
+            assert!(sequential(r, Want::default(), |_| Ok(())).is_err());
+            for size in 1..data.len() + 1 {
+                for known in [false, true] {
+                    assert!(chunked_fq(data, Want::default(), size, known).is_err());
                 }
             }
         }

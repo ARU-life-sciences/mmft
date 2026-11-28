@@ -298,6 +298,59 @@ where
     )
 }
 
+/// A batch of FASTQ records copied out of the reader: header, sequence and
+/// quality of each.
+#[derive(Default)]
+pub struct Batch {
+    data: Vec<u8>,
+    recs: Vec<[usize; 4]>,
+}
+
+impl Batch {
+    pub fn records(&self) -> impl Iterator<Item = (&[u8], &[u8], &[u8])> + '_ {
+        self.recs
+            .iter()
+            .map(|&[a, b, c, d]| (&self.data[a..b], &self.data[b..c], &self.data[c..d]))
+    }
+}
+
+/// Runs `work` on batches of about a job's worth of FASTQ records from `r`
+/// on `threads` workers, then `emit` on each result in order.
+pub fn fastq_batches<S, O, N, W, E>(
+    r: &mut Reader,
+    threads: usize,
+    init: N,
+    work: W,
+    emit: E,
+) -> Result<()>
+where
+    O: Send,
+    N: Fn() -> S + Sync,
+    W: Fn(&mut S, &Batch) -> O + Sync,
+    E: FnMut(O) -> Result<()>,
+{
+    par::ordered(
+        threads,
+        move || -> Result<Option<Batch>> {
+            let mut b = Batch::default();
+            while b.data.len() < JOB {
+                let Some(rec) = r.next()? else { break };
+                let a = b.data.len();
+                b.data.extend_from_slice(rec.head);
+                let s = b.data.len();
+                b.data.extend_from_slice(rec.seq);
+                let q = b.data.len();
+                b.data.extend_from_slice(rec.qual.unwrap_or_default());
+                b.recs.push([a, s, q, b.data.len()]);
+            }
+            Ok((!b.recs.is_empty()).then_some(b))
+        },
+        init,
+        |st, b| work(st, &b),
+        emit,
+    )
+}
+
 /// Appends a piece's bases, wrapped as `Out::fasta` would wrap the whole
 /// record: `offset` is the output position of its first base, `total` the
 /// record's length; the last piece also ends the last line.

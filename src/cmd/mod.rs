@@ -2,6 +2,7 @@
 
 pub mod extract;
 pub mod features;
+pub mod mask;
 pub mod motif;
 pub mod pieces;
 pub mod records;
