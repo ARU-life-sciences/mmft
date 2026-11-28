@@ -287,6 +287,8 @@ where
                                 upto - released,
                             );
                         }
+                        #[cfg(not(unix))]
+                        let _ = m;
                         released = upto;
                     }
                 }

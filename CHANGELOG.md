@@ -1,0 +1,57 @@
+# Changelog
+
+## 0.4.0 (2026-11-28)
+
+A rewrite with its own FASTA/FASTQ parser and I/O; noodles is no longer used.
+
+### Input and output
+
+- Reads plain, gzip and BGZF input, detected from the bytes rather than the file
+  name; BGZF is decompressed on several threads (libdeflate). Output named `.gz`
+  or `.bgz` is written as BGZF, so it can be indexed.
+- Reads 4-line FASTQ; record commands write FASTQ back out (`seq -a` writes FASTA).
+- Reads GenBank and EMBL files as FASTA (`>ACCESSION.VERSION DEFINITION`).
+- Uses fresh `.fai`/`.gzi` indexes: `len`, `names`, `num` and `n50` read only the
+  index, and `extract` reads only the bytes it needs, also inside a `.fa.gz`.
+- Uses every thread: reports scan chunks of the input in parallel, transforms
+  spread single records over all cores, and `faidx` builds indexes in parallel.
+  `-j` defaults to `$LSB_DJOB_NUMPROC` in an LSF job, else up to 8.
+
+### New commands
+
+- `stats` (N50/L50, auN, N90, contig N50 split at N runs, gaps, GC%, soft-masked %),
+  `comp`, `gaps`, `locate`, `telomere`, `skew`.
+- `faidx` (samtools-compatible `.fai`, plus `.gzi` for BGZF), `grep`, `seq`, `head`,
+  `sort`, `dedup`, `split`, `rename`, `wrap`, `flatten`.
+- `features`: sequences or proteins of GenBank/EMBL features, or a feature table.
+- `rotate`: start circular sequences at a position, a motif or per-sequence starts.
+
+### New options
+
+- `extract`: BED input (strand-aware), region files, `-r` from every record,
+  `--rc`, `-f` flanks, `-e` the first and last N bases of each sequence, and `-c`
+  for regions across the origin of circular sequences.
+- `locate --circular` finds motif hits across the origin.
+- `translate`: any frames and every NCBI genetic code.
+
+### Breaking changes
+
+- `len` prints `ID, length`, adding a file column only for several files or `-H`;
+  `-e`/`-l` have moved to `seq -m/-M`.
+- `gc` prints `ID, GC fraction` over A+C+G+T; `stats` GC% is over A+C+G+T.
+- File labels are paths as given, not basenames.
+- `extract` headers are `ID:START-END`. `filter` no longer edits descriptions.
+  `trans` is now `translate -f 6`, with `_frame=N` added to IDs.
+- `sample -s` counts bases, and sampling is seeded (`--seed`, default 11).
+- `reverse` complements IUPAC codes, and `telomere` matches soft-masked repeats.
+- Sequence output keeps the input's line width.
+
+### Fixes
+
+- `min` could panic on empty sequences.
+- A lone `\r` inside a sequence was left out of lengths but kept in the output.
+- `split` named `.fasta` inputs wrongly.
+- `trans` lost frame labels on records without descriptions.
+- Errors on stdin were treated as the end of input.
+
+Earlier versions: see the GitHub releases.

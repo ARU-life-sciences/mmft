@@ -266,6 +266,8 @@ impl Reader {
                         self.pos - self.released,
                     );
                 }
+                #[cfg(not(unix))]
+                let _ = m;
                 self.released = self.pos;
             }
         }

@@ -7,8 +7,8 @@ license = "MIT"
 description = "A minimal, fast fasta toolkit."
 keywords = ["fasta", "bioinformatics", "genomics", "tools"]
 categories = ["command-line-utilities", "science"]
-documentation = "https://github.com/tolkit/mmft"
-repository = "https://github.com/tolkit/mmft"
+documentation = "https://github.com/ARU-life-sciences/mmft"
+repository = "https://github.com/ARU-life-sciences/mmft"
 rust-version = "1.80"
 
 [dependencies]
@@ -33,10 +33,10 @@ panic = "abort"
 [profile.dist]
 inherits = "release"
 
-# Config for 'cargo dist'
+# Config for 'dist'
 [workspace.metadata.dist]
-# The preferred cargo-dist version to use in CI (Cargo.toml SemVer syntax)
-cargo-dist-version = "0.22.1"
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
 # The installers to generate for each app

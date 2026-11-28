@@ -642,6 +642,7 @@ fn revcomp_scalar(s: &mut [u8]) {
 
 /// COMPLEMENT restricted to letters, as two 16-entry nibble tables (one for
 /// letter codes 0x40..0x4f, one for 0x50..0x5f), each repeated per lane.
+#[cfg(target_arch = "x86_64")]
 const fn nibble_table(base: usize) -> [u8; 32] {
     let c = make_complement();
     let mut t = [0u8; 32];
@@ -652,7 +653,9 @@ const fn nibble_table(base: usize) -> [u8; 32] {
     }
     t
 }
+#[cfg(target_arch = "x86_64")]
 static COMP_LO: [u8; 32] = nibble_table(0x40);
+#[cfg(target_arch = "x86_64")]
 static COMP_HI: [u8; 32] = nibble_table(0x50);
 
 /// Reverse-complement with AVX2: 32 bytes at a time from both ends, letters
