@@ -3,8 +3,9 @@
 
 use super::pieces::{self, Plan, Pool};
 use super::{write_record, Ctx, Files, Width, Wrap};
-use crate::io::fasta::{Format, Record};
+use crate::io::fasta::{desc_of, id_of, Format, Record};
 use crate::io::output::{Out, Wrapping};
+use crate::io::scan::{self, FqRec};
 use crate::seq;
 use crate::translate::{Code, TABLES};
 use anyhow::{bail, Context, Result};
@@ -186,9 +187,16 @@ pub struct HeadArgs {
 
 #[derive(Args, Debug)]
 #[command(
-    after_help = "Examples:\n  mmft rename -m old2new.tsv asm.fa      IDs from a two-column map\n  \
-mmft rename -N -p ctg_ -i asm.fa        ctg_1, ctg_2, ... without descriptions\n  \
-mmft rename -p hap1_ asm.fa             prefix every ID"
+    after_help = "With -e, every match of the regex in a header (ID and description) is \
+replaced first; -m, -N, -p and -i then apply to the result.
+
+Examples:
+  mmft rename -m old2new.tsv asm.fa           IDs from a two-column map
+  mmft rename -N -p ctg_ -i asm.fa            ctg_1, ctg_2, ... without descriptions
+  mmft rename -p hap1_ asm.fa                 prefix every ID
+  mmft rename -e '.*' -r mito mito.fa         the whole header becomes 'mito'
+  mmft rename -e '\\|.*' -r '' x.fa           drop everything from the first '|'
+  mmft rename -e '^' -r 'r{nr}_' reads.fq     r1_, r2_, ... before each header"
 )]
 pub struct RenameArgs {
     #[command(flatten)]
@@ -208,6 +216,12 @@ pub struct RenameArgs {
     /// Error if an ID is missing from the map
     #[arg(long, requires = "map")]
     pub strict: bool,
+    /// Regex to replace in every header (all matches), with -r
+    #[arg(short = 'e', long, value_name = "REGEX", requires = "replace")]
+    pub regex: Option<String>,
+    /// Replacement for -e: $1 or ${name} for groups, {nr} for the record number
+    #[arg(short = 'r', long, value_name = "STR", requires = "regex")]
+    pub replace: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -278,13 +292,13 @@ struct Select {
 
 impl Select {
     #[inline]
-    fn hit(&self, rec: &Record) -> bool {
-        let id = rec.id();
+    fn hit(&self, head: &[u8]) -> bool {
+        let id = id_of(head);
         let m = self.ids.contains(id)
             || self
                 .re
                 .as_ref()
-                .is_some_and(|r| r.is_match(if self.id_only { id } else { rec.head }));
+                .is_some_and(|r| r.is_match(if self.id_only { id } else { head }));
         m != self.invert
     }
 
@@ -293,6 +307,10 @@ impl Select {
         !self.invert && self.re.is_none() && !self.ids.is_empty()
     }
 }
+
+/// A chunk's `grep` output: its text, hits, and each listed ID found (with
+/// the text length and hits up to it).
+type Hits = (Vec<u8>, u64, Vec<(Vec<u8>, usize, u64)>);
 
 fn run_select(ctx: &Ctx, files: &[PathBuf], sel: &Select, wrap: &Wrap, count: bool) -> Result<()> {
     let mut out = ctx.out()?;
@@ -303,8 +321,49 @@ fn run_select(ctx: &Ctx, files: &[PathBuf], sel: &Select, wrap: &Wrap, count: bo
         let mut n = 0u64;
         let mut found: HashSet<Vec<u8>> = HashSet::new();
         r.skip_counts();
+        if r.peek_format()? == Some(Format::Fastq) {
+            // reads, in parallel chunks: each gives its output, hits, and
+            // (to stop where the sequential reader would) where each listed
+            // ID was found
+            let (rest, base) = r.take_rest();
+            let texts = Pool::default();
+            let early = sel.can_stop_early();
+            scan::fastq_records(
+                rest,
+                base,
+                ctx.threads,
+                || (),
+                || (texts.get(), 0u64, Vec::new()),
+                |_, (t, k, at): &mut Hits, rec: &FqRec| {
+                    if !sel.hit(rec.head) {
+                        return;
+                    }
+                    *k += 1;
+                    if !count {
+                        pieces::fastq_into(t, rec.head, rec.seq, rec.qual);
+                    }
+                    if early {
+                        at.push((id_of(rec.head).to_vec(), t.len(), *k));
+                    }
+                },
+                |(t, k, at)| {
+                    let (mut upto, mut hits, mut go) = (t.len(), k, true);
+                    for (id, end, k) in at {
+                        found.insert(id);
+                        if found.len() == sel.ids.len() {
+                            (upto, hits, go) = (end, k, false);
+                            break;
+                        }
+                    }
+                    n += hits;
+                    out.put(&t[..upto])?;
+                    texts.put(t);
+                    Ok(go)
+                },
+            )?;
+        }
         while let Some(rec) = r.next()? {
-            if !sel.hit(&rec) {
+            if !sel.hit(rec.head) {
                 continue;
             }
             n += 1;
@@ -385,63 +444,76 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
     let mut out = ctx.out()?;
     let mut w = Width::new(&a.wrap, 80);
     // length as written out: gaps removed first if asked
-    let passes = |rec: &Record| {
+    let passes = |raw: &[u8], len: usize| {
         if a.min_len.is_none() && a.max_len.is_none() {
             return true;
         }
-        let mut len = rec.seq_len() as u64;
+        let mut len = len as u64;
         if a.remove_gaps {
-            len -= (seq::count_byte(rec.seq, b'-') + seq::count_byte(rec.seq, b'.')) as u64;
+            len -= (seq::count_byte(raw, b'-') + seq::count_byte(raw, b'.')) as u64;
         }
         !(a.min_len.is_some_and(|m| len < m) || a.max_len.is_some_and(|m| len > m))
     };
-    let head_of = |rec: &Record| if a.id_only { rec.id() } else { rec.head }.to_vec();
+    let head_of = |head: &[u8]| if a.id_only { id_of(head) } else { head }.to_vec();
     ctx.each_input(&a.input.files, |_, _, r| {
         if r.peek_format()? == Some(Format::Fastq) {
-            // reads: one short line each, transformed with their qualities
-            let (mut s, mut q) = (Vec::new(), Vec::new());
-            while let Some(rec) = r.next()? {
-                if !passes(&rec) {
-                    continue;
-                }
-                s.clear();
-                s.extend_from_slice(rec.seq);
-                q.clear();
-                q.extend_from_slice(rec.qual.unwrap_or_default());
-                if a.remove_gaps {
-                    let mut k = 0;
-                    for i in 0..s.len() {
-                        if s[i] != b'-' && s[i] != b'.' {
-                            s[k] = s[i];
-                            q[k] = q[i];
-                            k += 1;
-                        }
+            // reads: transformed with their qualities, in parallel chunks
+            let (rest, base) = r.take_rest();
+            let texts = Pool::default();
+            return scan::fastq_records(
+                rest,
+                base,
+                ctx.threads,
+                || (Vec::new(), Vec::new()),
+                || texts.get(),
+                |(s, q): &mut (Vec<u8>, Vec<u8>), t: &mut Vec<u8>, rec: &FqRec| {
+                    if !passes(rec.seq, rec.seq.len()) {
+                        return;
                     }
-                    s.truncate(k);
-                    q.truncate(k);
-                }
-                if a.upper {
-                    s.make_ascii_uppercase();
-                } else if a.lower {
-                    s.make_ascii_lowercase();
-                }
-                if a.revcomp {
-                    seq::revcomp(&mut s);
-                    q.reverse();
-                }
-                if a.fasta {
-                    out.fasta(&head_of(&rec), &s, a.wrap.width.unwrap_or(0))?;
-                } else {
-                    out.fastq(&head_of(&rec), &s, &q)?;
-                }
-            }
-            return Ok(());
+                    s.clear();
+                    s.extend_from_slice(rec.seq);
+                    q.clear();
+                    q.extend_from_slice(rec.qual);
+                    if a.remove_gaps {
+                        let mut k = 0;
+                        for i in 0..s.len() {
+                            if s[i] != b'-' && s[i] != b'.' {
+                                s[k] = s[i];
+                                q[k] = q[i];
+                                k += 1;
+                            }
+                        }
+                        s.truncate(k);
+                        q.truncate(k);
+                    }
+                    if a.upper {
+                        s.make_ascii_uppercase();
+                    } else if a.lower {
+                        s.make_ascii_lowercase();
+                    }
+                    if a.revcomp {
+                        seq::revcomp(s);
+                        q.reverse();
+                    }
+                    let head = if a.id_only { id_of(rec.head) } else { rec.head };
+                    if a.fasta {
+                        pieces::fasta_into(t, head, s, a.wrap.width.unwrap_or(0));
+                    } else {
+                        pieces::fastq_into(t, head, s, q);
+                    }
+                },
+                |t| {
+                    out.put(&t)?;
+                    texts.put(t);
+                    Ok(true)
+                },
+            );
         }
         if !transform && !w.is_fixed() {
             // records copied through as they are
             while let Some(rec) = r.next()? {
-                if passes(&rec) {
-                    out.fasta_raw(&head_of(&rec), rec.seq)?;
+                if passes(rec.seq, rec.seq_len()) {
+                    out.fasta_raw(&head_of(rec.head), rec.seq)?;
                 }
             }
             return Ok(());
@@ -459,7 +531,7 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
             r,
             ctx.threads,
             plan,
-            |rec| passes(rec).then(|| (head_of(rec), w.for_raw(rec.seq))),
+            |rec| passes(rec.seq, rec.seq_len()).then(|| (head_of(rec.head), w.for_raw(rec.seq))),
             || (Vec::new(), Vec::new()),
             |(buf, o): &mut (Vec<u8>, Vec<u8>), v| {
                 // cache-sized pieces: strip, transform, collect
@@ -723,9 +795,19 @@ fn read_map(path: &Path) -> Result<HashMap<Vec<u8>, Vec<u8>>> {
 }
 
 pub fn rename(ctx: &Ctx, a: &RenameArgs) -> Result<()> {
-    if a.map.is_none() && a.prefix.is_none() && !a.number && !a.id_only {
-        bail!("nothing to do: give -m FILE, -p PREFIX, -N and/or -i");
+    if a.map.is_none() && a.prefix.is_none() && !a.number && !a.id_only && a.regex.is_none() {
+        bail!("nothing to do: give -m FILE, -p PREFIX, -N, -i and/or -e REGEX -r STR");
     }
+    let re = a.regex.as_deref().map(compile).transpose()?;
+    // the replacement around each {nr}, each part expanded on its own (so
+    // `$1{nr}` stays group 1 then the number)
+    let parts: Vec<&[u8]> = a
+        .replace
+        .as_deref()
+        .unwrap_or("")
+        .split("{nr}")
+        .map(str::as_bytes)
+        .collect();
     let map = a.map.as_deref().map(read_map).transpose()?;
     let prefix = a.prefix.as_deref().unwrap_or("").as_bytes();
     let mut out = ctx.out()?;
@@ -736,28 +818,39 @@ pub fn rename(ctx: &Ctx, a: &RenameArgs) -> Result<()> {
         r.skip_counts();
         while let Some(rec) = r.next()? {
             n += 1;
+            let head = match &re {
+                Some(re) => re.replace_all(rec.head, |c: &regex::bytes::Captures| {
+                    let mut v = Vec::new();
+                    for (i, part) in parts.iter().enumerate() {
+                        if i > 0 {
+                            v.extend_from_slice(itoa::Buffer::new().format(n).as_bytes());
+                        }
+                        c.expand(part, &mut v);
+                    }
+                    v
+                }),
+                None => std::borrow::Cow::Borrowed(rec.head),
+            };
+            let old = id_of(&head);
             id.clear();
             id.extend_from_slice(prefix);
             if a.number {
                 id.extend_from_slice(itoa::Buffer::new().format(n).as_bytes());
             } else if let Some(m) = &map {
-                match m.get(rec.id()) {
+                match m.get(old) {
                     Some(new) => id.extend_from_slice(new),
                     None => {
                         if a.strict {
-                            bail!(
-                                "ID '{}' is not in the map",
-                                String::from_utf8_lossy(rec.id())
-                            );
+                            bail!("ID '{}' is not in the map", String::from_utf8_lossy(old));
                         }
                         unmapped += 1;
-                        id.extend_from_slice(rec.id());
+                        id.extend_from_slice(old);
                     }
                 }
             } else {
-                id.extend_from_slice(rec.id());
+                id.extend_from_slice(old);
             }
-            let desc = if a.id_only { None } else { rec.desc() };
+            let desc = if a.id_only { None } else { desc_of(&head) };
             if let Some(q) = rec.qual {
                 if let Some(d) = desc {
                     id.push(b' ');

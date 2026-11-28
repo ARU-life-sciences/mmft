@@ -32,13 +32,16 @@ fn run_stdin(args: &[&str], input: Option<&[u8]>) -> (String, String, bool) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = c.spawn().unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        if let Some(i) = input {
-            stdin.write_all(i).unwrap();
+    // feed stdin from a thread, so a big output can't fill its pipe first
+    let mut stdin = child.stdin.take().unwrap();
+    let data = input.map(<[u8]>::to_vec);
+    let feed = std::thread::spawn(move || {
+        if let Some(i) = data {
+            let _ = stdin.write_all(&i);
         }
-    }
+    });
     let o = child.wait_with_output().unwrap();
+    feed.join().unwrap();
     (
         String::from_utf8(o.stdout).unwrap(),
         String::from_utf8(o.stderr).unwrap(),
@@ -670,13 +673,19 @@ fn fastq_reports_in_chunks() {
     let fq = d.join("r.fq");
     let mut text = String::new();
     let (mut lens, mut n_total) = (String::new(), 0usize);
+    let (mut fasta, mut picked) = (String::new(), String::new());
     for i in 0..40_000usize {
         let n = 50 + i % 151;
         let s: String = (0..n)
             .map(|k| ['A', 'C', 'G', 'T', 'N'][(i * 7 + k * 3) % 5])
             .collect();
         let q: String = (0..n).map(|k| if k % 7 == 0 { '@' } else { '+' }).collect();
-        text += &format!("@read{i} x\n{s}\n+\n{q}\n");
+        let rec = format!("@read{i} x\n{s}\n+\n{q}\n");
+        if i == 5 || i == 39_990 {
+            picked += &rec;
+        }
+        text += &rec;
+        fasta += &format!(">read{i}\n{s}\n");
         lens += &format!("read{i}\t{n}\n");
         n_total += n;
     }
@@ -691,8 +700,72 @@ fn fastq_reports_in_chunks() {
         assert_eq!(out, lens);
         let num = ok(&["-j", j, "num", p(&fq)]);
         assert!(num.contains(&format!("\t40000\t{n_total}")), "{num}");
+        // record commands read FASTQ in chunks too
+        for f in [p(&fq), p(&gz)] {
+            assert_eq!(ok(&["-j", j, "seq", "-a", "-i", "-w", "0", f]), fasta);
+            assert_eq!(ok(&["-j", j, "grep", "-p", "read39990,read5", f]), picked);
+            assert_eq!(
+                ok(&["-j", j, "grep", "-c", "-r", "read1[0-9]* ", f]),
+                "11111\n"
+            );
+            assert_eq!(ok(&["-j", j, "seq", f]), text);
+        }
+        let (out, _, success) = run_stdin(
+            &["-j", j, "seq", "-a", "-i", "-w", "0"],
+            Some(text.as_bytes()),
+        );
+        assert!(success && out == fasta);
     }
     // a malformed record far into the file is still an error
     fs::write(&fq, text.clone() + "@bad\nACGT\n+\nIII\n").unwrap();
     assert!(!run(&["len", p(&fq)]).2);
+}
+
+#[test]
+fn contigs_and_regex_rename() {
+    let d = dir("contigs");
+    let f = d.join("c.fa");
+    fs::write(&f, ">a x\nNNACGT\nNACGNN\nNNTT\n>b\nACGT\n>c\nNNN\n").unwrap();
+    assert_eq!(
+        ok(&["contigs", p(&f)]),
+        ">a:3-6\nACGT\n>a:8-10\nACG\n>a:15-16\nTT\n>b:1-4\nACGT\n"
+    );
+    assert_eq!(
+        ok(&["cutN", "-g", "2", "-w", "0", p(&f)]),
+        ">a:3-10\nACGTNACG\n>a:15-16\nTT\n>b:1-4\nACGT\n"
+    );
+    assert_eq!(
+        ok(&["contigs", "-m", "3", "--bed", p(&f)]),
+        "a\t2\t6\na\t7\t10\nb\t0\t4\n"
+    );
+    let (out, _, success) = run_stdin(&["contigs"], Some(b"@r\nACNNGT\n+\nABCDEF\n"));
+    assert!(success);
+    assert_eq!(out, "@r:1-2\nAC\n+\nAB\n@r:5-6\nGT\n+\nEF\n");
+    let r = d.join("r.fa");
+    fs::write(&r, ">s1 first|x\nACGT\n>s2|y z\nGG\n").unwrap();
+    assert_eq!(
+        ok(&["rename", "-e", ".*", "-r", "mito", p(&r)]),
+        ">mito\nACGT\n>mito\nGG\n"
+    );
+    assert_eq!(
+        ok(&["rename", "-e", "\\|.*", "-r", "", p(&r)]),
+        ">s1 first\nACGT\n>s2\nGG\n"
+    );
+    assert_eq!(
+        ok(&[
+            "rename",
+            "-e",
+            "^(s)(\\d)",
+            "-r",
+            "${2}_$1{nr}",
+            "-i",
+            p(&r)
+        ]),
+        ">1_s1\nACGT\n>2_s2|y\nGG\n"
+    );
+    assert_eq!(
+        ok(&["rename", "-e", "\\|", "-r", "_", "-p", "p_", p(&r)]),
+        ">p_s1 first_x\nACGT\n>p_s2_y z\nGG\n"
+    );
+    assert!(!run(&["rename", "-e", "x", p(&r)]).2);
 }

@@ -54,7 +54,8 @@ On a 14 Gb genome stored as a 4.5 GB BGZF release on Lustre (`dmAdoAnnu1`),
 `mmft len` takes 0.05 s and extracting 1 Mb from the middle takes 0.1 s.
 
 On 8 million 150 bp reads (a 2.6 GB FASTQ), `stats` takes 0.8 s (4.1 s in
-0.4.0), `comp` 3.1 s (10.7 s) and `dust` 7.9 s (`sdust`: 139 s).
+0.4.0), `comp` 3.1 s (10.7 s), `dust` 7.9 s (`sdust`: 139 s), FASTQ to FASTA
+0.32 s (1.8 s) and `grep -f` with 200,000 IDs 1.5 s (5.4 s).
 
 Where the speed comes from:
 
@@ -100,6 +101,7 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | **Records** | |
 | `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc` (`--mark-strand rc\|no\|sign` sets the header mark); `-f N` flanks, `-e N` the first and last N bases of each sequence, `-c` circular (regions across the origin); FASTQ keeps qualities |
 | `faidx` (`index`) | write a samtools-compatible `.fai` (+ `.gzi` for BGZF); with regions, extract them |
+| `contigs` (`cutn`) | split sequences into contigs at runs of `-g N` Ns (default 1), named `ID:START-END`; `-m` minimum length, `--bed` coordinates only (seqtk `cutN` with exact N runs) |
 | `windows` (`sliding`) | windows of `-W N` bases every `-s N` (overlapping or not) as sequences, or `--bed`; `-F` full-size only, `-c` circular (across the origin); FASTQ keeps qualities |
 | `mask` | mask BED regions (`-b`), or the soft-masked bases (`--lower`): lowercase, or `--hard` N (`--char C`); `-v` masks the rest; keeps the line layout; FASTQ keeps qualities |
 | `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
@@ -110,7 +112,7 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `reverse` (`revcomp`, `rc`) | reverse-complement (IUPAC aware) |
 | `translate` | any frames (`-f 1,-1` or `-f 6`), NCBI genetic codes (`-T 5`; `--list-tables`), ambiguous codons resolved where possible (GCN → A), `-x` drops a final stop |
 | `head` | first N records |
-| `rename` | two-column map (`-m`), prefix (`-p`), numbering (`-N`), drop descriptions (`-i`) |
+| `rename` | two-column map (`-m`), prefix (`-p`), numbering (`-N`), drop descriptions (`-i`), regex replacement in headers (`-e REGEX -r STR`, with `$1` and `{nr}`) |
 | `sample` | `-n` records, `-p` fraction or `-s` total bases; seeded and reproducible |
 | `sort` | longest first, or by name in natural order (`-n`), `-r` reverses |
 | `dedup` | drop repeated sequences (case-insensitive; `-b` both strands) or IDs (`-n`) |
@@ -149,7 +151,7 @@ Options shared by every command:
   `faidx` leaves empty sequences out of the `.fai`.
 - A `>` only starts a record at the beginning of a line.
 - **FASTQ** in gives FASTQ out from the record commands (`grep`, `head`, `seq`,
-  `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`, `windows`,
+  `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`, `windows`, `contigs`,
   `mask`, `dust -m`);
   qualities follow cuts and reverse complements. `seq -a` writes FASTA.
 - **GenBank/EMBL** records become `>ACCESSION.VERSION DEFINITION` with the

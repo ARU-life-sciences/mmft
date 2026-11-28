@@ -19,7 +19,16 @@
   (lowercase) or hard (`--hard`, `--char C`), or everything else (`-v`),
   keeping the line layout; FASTQ keeps its qualities.
 - FASTQ reports (`len`, `num`, `stats`, `gc`, `comp`, `gaps`) read the input in
-  parallel chunks like FASTA: 3-5x faster on plain and BGZF FASTQ.
+  parallel chunks like FASTA: 3-5x faster on plain and BGZF FASTQ. `seq`
+  (and `reverse`, `wrap`, `flatten`) and `grep`/`filter`/`regex` read FASTQ in
+  parallel chunks too: 4-5x faster on plain FASTQ, about 2x on BGZF. Outputs are
+  unchanged.
+- `contigs` (aliases `cutn`, `cutN`): splits sequences at runs of `-g` Ns
+  (default 1, as `stats` counts contigs) into pieces named `ID:START-END`, or
+  lists them as BED (`--bed`); `-m` drops short ones. The same output as
+  `seqtk cutN -n G -p <large>`.
+- `rename -e REGEX -r STR`: replaces every match in each header first (`$1`,
+  `${name}` for groups, `{nr}` for the record number).
 - `gc`, `comp` and other tables print decimals without Rust's formatting
   machinery (same digits): `comp` on 8M reads takes 3.1 s instead of 10.7 s.
 

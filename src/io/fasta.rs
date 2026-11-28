@@ -71,6 +71,15 @@ pub struct Reader {
     flat: Option<flat::Kind>,
 }
 
+/// The unread rest of an input, for code that cuts it into chunks itself
+/// (see `Reader::take_rest`).
+pub enum Rest {
+    /// a memory-mapped file, from this offset
+    Mapped(Arc<memmap2::Mmap>, usize),
+    /// bytes already read, then the rest of the stream
+    Stream(Vec<u8>, Option<Box<dyn Read + Send>>),
+}
+
 /// `Record::nl` when line breaks were not counted.
 const UNCOUNTED: usize = usize::MAX;
 
@@ -247,6 +256,23 @@ impl Reader {
             }
             Store::Owned(_) => None,
         }
+    }
+
+    /// Hands over the input from the read position on, and its stream
+    /// offset; the reader is at EOF afterwards.
+    pub fn take_rest(&mut self) -> (Rest, u64) {
+        let off = self.base + self.pos as u64;
+        let (pos, end) = (self.pos, self.end);
+        let rest = match std::mem::replace(&mut self.store, Store::Owned(Vec::new())) {
+            Store::Mapped(m) => Rest::Mapped(m, pos),
+            Store::Owned(mut v) => {
+                v.truncate(end);
+                v.drain(..pos);
+                Rest::Stream(v, self.src.take())
+            }
+        };
+        (self.pos, self.end, self.eof) = (0, 0, true);
+        (rest, off)
     }
 
     /// For a mapped file, drops pages behind the read position from this

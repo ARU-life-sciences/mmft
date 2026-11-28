@@ -5,6 +5,8 @@ use super::extract::cut;
 use super::pieces::{self, Pool};
 use super::report;
 use super::{Ctx, Files, Width, Wrap};
+use crate::io::fasta::id_of;
+use crate::io::scan::{self, Want};
 use crate::par;
 use crate::util::parse_pos;
 use anyhow::{bail, Result};
@@ -51,6 +53,105 @@ pub struct WindowsArgs {
     pub bed: bool,
     #[command(flatten)]
     pub wrap: Wrap,
+}
+
+#[derive(Args, Debug)]
+#[command(
+    after_help = "Splits each sequence at runs of at least --gap Ns (N or n), the gaps that \
+`mmft gaps` lists and `mmft stats` counts contigs between, and writes the pieces in between \
+named ID:START-END (1-based, as `extract` names regions; a sequence without gaps too). Such runs \
+at the ends are dropped too. Unlike seqtk cutN (whose -n is 1000), a gap is a run of Ns only, with no \
+other bases allowed inside. FASTQ keeps its qualities.
+
+Examples:
+  mmft contigs asm.fa > contigs.fa         split scaffolds at every N run
+  mmft contigs -g 100 -m 1k asm.fa.gz      at runs of >= 100 Ns; contigs >= 1 kb
+  mmft contigs --bed asm.fa > contigs.bed  contig coordinates as BED"
+)]
+pub struct ContigsArgs {
+    #[command(flatten)]
+    pub input: Files,
+    /// Shortest run of Ns that splits a sequence
+    #[arg(short = 'g', long, value_name = "N", default_value_t = 1)]
+    pub gap: u64,
+    /// Leave out contigs shorter than N bases (k/m/g suffixes allowed)
+    #[arg(short = 'm', long, value_name = "N")]
+    pub min_len: Option<String>,
+    /// Print the contigs as BED (ID, start, end) instead of their sequences
+    #[arg(short = 'b', long)]
+    pub bed: bool,
+    #[command(flatten)]
+    pub wrap: Wrap,
+}
+
+/// The contigs of a sequence of `len` bases with N runs `runs` (in order):
+/// the stretches between runs of at least `gap` Ns, at least `min` long.
+fn contig_spans(
+    runs: impl Iterator<Item = (u64, u64)>,
+    len: u64,
+    gap: u64,
+    min: u64,
+) -> Vec<(u64, u64)> {
+    let mut v = Vec::new();
+    let mut at = 0;
+    for (s, e) in runs.filter(|(s, e)| e - s >= gap) {
+        if s > at {
+            v.push((at, s));
+        }
+        at = e;
+    }
+    if len > at {
+        v.push((at, len));
+    }
+    v.retain(|(s, e)| e - s >= min);
+    v
+}
+
+/// Runs of N (either case) in a clean sequence.
+fn n_runs(seq: &[u8]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let s = i + memchr::memchr2(b'N', b'n', &seq[i..])?;
+        let e = seq[s..]
+            .iter()
+            .position(|&b| b | 0x20 != b'n')
+            .map_or(seq.len(), |k| s + k);
+        i = e;
+        Some((s as u64, e as u64))
+    })
+}
+
+pub fn contigs(ctx: &Ctx, a: &ContigsArgs) -> Result<()> {
+    let gap = a.gap.max(1);
+    let min = match &a.min_len {
+        Some(m) => parse_pos(m)?.max(1),
+        None => 1,
+    };
+    let mut out = ctx.out()?;
+    if a.bed {
+        let want = Want {
+            runs: true,
+            ..Want::default()
+        };
+        ctx.each_path(&a.input.files, |_, path| {
+            scan::records(path, ctx.threads, want, |r| {
+                let id = id_of(r.head);
+                for (s, e) in contig_spans(r.runs.iter().copied(), r.len, gap, min) {
+                    out.put(id)?;
+                    out.byte(b'\t')?;
+                    out.num(s)?;
+                    out.byte(b'\t')?;
+                    out.num(e)?;
+                    out.byte(b'\n')?;
+                }
+                Ok(())
+            })
+        })?;
+        return Ok(out.finish()?);
+    }
+    write_pieces(ctx, &a.input.files, &a.wrap, out, |seq| {
+        contig_spans(n_runs(seq), seq.len() as u64, gap, min).into_iter()
+    })
 }
 
 /// Window size, step and options.
@@ -166,11 +267,31 @@ pub fn windows(ctx: &Ctx, a: &WindowsArgs) -> Result<()> {
         })?;
         return Ok(out.finish()?);
     }
+    write_pieces(ctx, &a.input.files, &a.wrap, out, |seq| {
+        spec.iter(seq.len() as u64)
+    })
+}
+
+/// Writes pieces of every record, named ID:START-END: `spans` gives a
+/// record's pieces from its clean sequence, as [start, end) (an end past the
+/// length runs across the origin). Records are cut and formatted on every
+/// thread; FASTQ keeps its qualities.
+pub(crate) fn write_pieces<F, I>(
+    ctx: &Ctx,
+    files: &[std::path::PathBuf],
+    wrap: &Wrap,
+    mut out: crate::io::output::Out,
+    mut spans: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]) -> I + Send,
+    I: Iterator<Item = (u64, u64)> + Send,
+{
     // buffers go back for reuse, so big outputs don't fault in fresh pages
     let (texts, seqs) = (Pool::default(), Pool::default());
-    ctx.each_input(&a.input.files, |_, _, r| {
-        let mut w = Width::new(&a.wrap, 80);
-        let mut cur: Option<(Arc<Seq>, Iter)> = None;
+    ctx.each_input(files, |_, _, r| {
+        let mut w = Width::new(wrap, 80);
+        let mut cur: Option<(Arc<Seq>, I)> = None;
         par::ordered(
             ctx.threads,
             || -> Result<Option<Job>> {
@@ -182,7 +303,7 @@ pub fn windows(ctx: &Ctx, a: &WindowsArgs) -> Result<()> {
                         let width = w.for_raw(rec.seq);
                         let mut seq = seqs.get();
                         rec.clean_seq(&mut seq);
-                        let it = spec.iter(seq.len() as u64);
+                        let it = spans(&seq);
                         let s = Seq {
                             id: rec.id().to_vec(),
                             seq,
@@ -311,6 +432,20 @@ mod tests {
             [(0, 4), (3, 7), (6, 10), (9, 13)]
         );
         assert_eq!(wins(20, 5, false, true, 10), [(0, 10)]);
+    }
+
+    #[test]
+    fn contig_pieces() {
+        let runs = |s: &[u8]| n_runs(s).collect::<Vec<_>>();
+        assert_eq!(runs(b"NNACnNGTN"), [(0, 2), (4, 6), (8, 9)]);
+        assert!(runs(b"ACGT").is_empty());
+        let seq = b"NNACGTNACGNNNNTTN";
+        let c = |gap, min| contig_spans(n_runs(seq), seq.len() as u64, gap, min);
+        assert_eq!(c(1, 1), [(2, 6), (7, 10), (14, 16)]);
+        assert_eq!(c(2, 1), [(2, 10), (14, 17)]);
+        assert_eq!(c(2, 4), [(2, 10)]);
+        assert_eq!(c(9, 1), [(0, 17)]);
+        assert!(contig_spans(n_runs(b"NNN"), 3, 1, 1).is_empty());
     }
 
     #[test]

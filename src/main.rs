@@ -23,6 +23,7 @@ Examples:
   mmft gaps asm.fa > gaps.bed                   N runs as BED
   mmft locate -p GAATTC genome.fa               motif hits (IUPAC ok, both strands) as BED
   mmft windows -W 100k -s 50k asm.fa            100 kb windows every 50 kb (--bed for BED)
+  mmft contigs asm.fa > contigs.fa              split scaffolds at N runs (seqtk cutN)
   mmft dust genome.fa > dust.bed                low-complexity regions (sdust), or -m to mask
   mmft mask -b rep.bed --hard genome.fa         hard-mask BED regions (default: soft, lowercase)
   mmft translate -T 5 mito_cds.fa               translate with genetic code 5
@@ -87,6 +88,9 @@ enum Cmd {
     /// Fixed-size windows along every sequence (sliding, overlapping or not), or as BED
     #[command(visible_alias = "sliding")]
     Windows(cmd::windows::WindowsArgs),
+    /// Split sequences into contigs at runs of Ns (seqtk cutN), as sequences or BED
+    #[command(visible_aliases = ["cutn", "cutN"])]
+    Contigs(cmd::windows::ContigsArgs),
     /// Low-complexity regions (symmetric DUST, as sdust/dustmasker) as BED, or masked (-m)
     Dust(cmd::mask::DustArgs),
     /// Mask regions (BED) or soft-masked bases: soft (lowercase) or hard (N); -v the rest
@@ -167,6 +171,7 @@ fn main() {
         Cmd::Gaps(a) => report::gaps(&ctx, a),
         Cmd::Locate(a) => motif::locate(&ctx, a),
         Cmd::Windows(a) => windows::windows(&ctx, a),
+        Cmd::Contigs(a) => windows::contigs(&ctx, a),
         Cmd::Dust(a) => mask::dust(&ctx, a),
         Cmd::Mask(a) => mask::mask(&ctx, a),
         Cmd::Extract(a) => extract::extract(&ctx, a),

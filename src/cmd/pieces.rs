@@ -407,6 +407,17 @@ pub fn fasta_into(dst: &mut Vec<u8>, head: &[u8], seq: &[u8], width: usize) {
     }
 }
 
+/// Appends a FASTQ record.
+pub fn fastq_into(dst: &mut Vec<u8>, head: &[u8], seq: &[u8], qual: &[u8]) {
+    dst.push(b'@');
+    dst.extend_from_slice(head);
+    dst.push(b'\n');
+    dst.extend_from_slice(seq);
+    dst.extend_from_slice(b"\n+\n");
+    dst.extend_from_slice(qual);
+    dst.push(b'\n');
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
