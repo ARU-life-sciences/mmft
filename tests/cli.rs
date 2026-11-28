@@ -514,3 +514,36 @@ fn genbank_input_and_features() {
         "{list}"
     );
 }
+
+#[test]
+fn wrap_and_flatten() {
+    let d = dir("wrap");
+    let f = d.join("w.fa");
+    fs::write(&f, ">a desc\nACGTA\nCG\r\nTTTTTTTT\n>empty\n>b\nac\n").unwrap();
+    assert_eq!(
+        ok(&["wrap", "-w", "4", p(&f)]),
+        ">a desc\nACGT\nACGT\nTTTT\nTTT\n>empty\n>b\nac\n"
+    );
+    assert_eq!(
+        ok(&["flatten", p(&f)]),
+        ">a desc\nACGTACGTTTTTTTT\n>empty\n>b\nac\n"
+    );
+    assert_eq!(ok(&["unwrap", p(&f)]), ok(&["wrap", "-w", "0", p(&f)]));
+    let long = format!(">x\n{}\n", "A".repeat(150));
+    fs::write(&f, &long).unwrap();
+    assert_eq!(
+        ok(&["wrap", p(&f)]),
+        format!(
+            ">x\n{}\n{}\n{}\n",
+            "A".repeat(60),
+            "A".repeat(60),
+            "A".repeat(30)
+        )
+    );
+    let fq = d.join("r.fq");
+    fs::write(&fq, "@r\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    assert_eq!(
+        ok(&["wrap", "-w", "3", p(&fq)]),
+        "@r\nACGTACGT\n+\nIIIIIIII\n"
+    );
+}

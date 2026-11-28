@@ -24,6 +24,37 @@ pub struct WrapFiles {
 
 #[derive(Args, Debug)]
 #[command(
+    after_help = "Every sequence is rewritten at the same width, whatever its lines were. \
+FASTQ is always one line, so it passes through unchanged.
+
+Examples:
+  mmft wrap asm.fa > wrapped.fa          60 bases per line
+  mmft wrap -w 80 -o asm.fa.gz asm.fa    80 per line, written as BGZF
+  mmft flatten asm.fa.gz | grep -c GAATTC"
+)]
+pub struct WrapArgs {
+    #[command(flatten)]
+    pub input: Files,
+    /// Bases per line (0 = one line, as `flatten`)
+    #[arg(short = 'w', long, value_name = "N", default_value_t = 60)]
+    pub width: usize,
+}
+
+#[derive(Args, Debug)]
+#[command(
+    after_help = "FASTQ is already one line, so it passes through unchanged.
+
+Examples:
+  mmft flatten asm.fa > one_line.fa
+  mmft flatten asm.fa.gz | paste - - | head    ID and sequence side by side"
+)]
+pub struct FlattenArgs {
+    #[command(flatten)]
+    pub input: Files,
+}
+
+#[derive(Args, Debug)]
+#[command(
     after_help = "IDs are the header up to the first space/tab. With -p/-f, reading a \
 file stops once every ID has been found (IDs are assumed unique)."
 )]
@@ -495,22 +526,29 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
     Ok(out.finish()?)
 }
 
+/// `seq` with only the given transform and line width.
+fn plain_seq(input: &Files, revcomp: bool, wrap: Wrap) -> SeqArgs {
+    SeqArgs {
+        input: input.clone(),
+        min_len: None,
+        max_len: None,
+        upper: false,
+        lower: false,
+        revcomp,
+        id_only: false,
+        remove_gaps: false,
+        fasta: false,
+        wrap,
+    }
+}
+
 pub fn reverse(ctx: &Ctx, a: &WrapFiles) -> Result<()> {
-    seq(
-        ctx,
-        &SeqArgs {
-            input: a.input.clone(),
-            min_len: None,
-            max_len: None,
-            upper: false,
-            lower: false,
-            revcomp: true,
-            id_only: false,
-            remove_gaps: false,
-            fasta: false,
-            wrap: a.wrap.clone(),
-        },
-    )
+    seq(ctx, &plain_seq(&a.input, true, a.wrap.clone()))
+}
+
+/// Rewrites every sequence at `width` bases per line (0 = one line).
+pub fn wrap(ctx: &Ctx, files: &Files, width: usize) -> Result<()> {
+    seq(ctx, &plain_seq(files, false, Wrap { width: Some(width) }))
 }
 
 fn parse_frames(s: &str) -> Result<Vec<i8>> {

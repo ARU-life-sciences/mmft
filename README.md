@@ -95,6 +95,8 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
 | `filter`, `regex` | shorthands for `grep -f` and `grep -r` |
 | `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`), FASTQ to FASTA (`-a`) |
+| `wrap` | rewrite every sequence at `-w N` bases per line (default 60) |
+| `flatten` (`unwrap`) | every sequence on one line |
 | `reverse` (`revcomp`, `rc`) | reverse-complement (IUPAC aware) |
 | `translate` | any frames (`-f 1,-1` or `-f 6`), NCBI genetic codes (`-T 5`; `--list-tables`), ambiguous codons resolved where possible (GCN → A), `-x` drops a final stop |
 | `head` | first N records |
@@ -158,6 +160,8 @@ mmft extract asm.fa.gz chr1:1-1000 chrM       # regions, fast with .fai/.gzi
 mmft extract -b genes.bed -N genome.fa        # BED regions named by column 4
 mmft grep -f ids.txt -v reads.fq.gz           # drop listed reads (FASTQ stays FASTQ)
 mmft seq -m 1000 -i -w 0 asm.fa               # >= 1 kb, bare IDs, one line each
+mmft wrap asm.fa > wrapped.fa                 # 60 bases per line (-w 80 for 80)
+mmft flatten asm.fa.gz | paste - - | head     # one line each: ID and sequence side by side
 mmft translate -T 5 -x cds.fa                 # invertebrate mitochondrial code
 mmft locate -p TTAGGG -c asm.fa               # telomere motif counts
 mmft sort -o sorted.fa.gz asm.fa && mmft faidx sorted.fa.gz

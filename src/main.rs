@@ -19,6 +19,7 @@ Examples:
   mmft extract -b genes.bed genome.fa           BED regions; strand '-' rows reverse-complemented
   mmft grep -p chr1,chr2 genome.fa              records by ID (-f ids.txt, -r REGEX, -v)
   mmft seq -m 1000 -i -w 0 asm.fa               length >= 1000, ID only, unwrapped
+  mmft wrap -w 60 asm.fa / mmft flatten asm.fa  multi-line / one-line FASTA
   mmft gaps asm.fa > gaps.bed                   N runs as BED
   mmft locate -p GAATTC genome.fa               motif hits (IUPAC ok, both strands) as BED
   mmft translate -T 5 mito_cds.fa               translate with genetic code 5
@@ -94,6 +95,11 @@ enum Cmd {
     Regex(cmd::records::RegexArgs),
     /// Transform records: rewrap, case, reverse-complement, length filter, ID only, degap
     Seq(cmd::records::SeqArgs),
+    /// Wrap sequences at a fixed line width (default 60 bases)
+    Wrap(cmd::records::WrapArgs),
+    /// Put every sequence on one line
+    #[command(visible_alias = "unwrap")]
+    Flatten(cmd::records::FlattenArgs),
     /// Reverse-complement every record (IUPAC aware)
     #[command(visible_aliases = ["revcomp", "rc"])]
     Reverse(cmd::records::WrapFiles),
@@ -156,6 +162,8 @@ fn main() {
         Cmd::Filter(a) => records::filter(&ctx, a),
         Cmd::Regex(a) => records::regex(&ctx, a),
         Cmd::Seq(a) => records::seq(&ctx, a),
+        Cmd::Wrap(a) => records::wrap(&ctx, &a.input, a.width),
+        Cmd::Flatten(a) => records::wrap(&ctx, &a.input, 0),
         Cmd::Reverse(a) => records::reverse(&ctx, a),
         Cmd::Translate(a) => records::translate(&ctx, a, "1"),
         Cmd::Trans(a) => records::translate(&ctx, a, "6"),
