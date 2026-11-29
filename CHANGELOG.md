@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Plain (non-BGZF) gzip files are decompressed on several threads, as
+  rapidgzip does: each thread guesses where a deflate block starts in its
+  part of the file and decodes it with the 32 KiB before it unknown, and
+  the guesses are checked in order, so the output is always what gzip gives
+  (each member's CRC and length are checked too). `stats` on a 600 Mb genome
+  as plain gzip takes 0.37 s on 8 threads instead of 1.8 s, and on ENA's
+  `.fastq.gz` of 1.18M E. coli reads 0.37 s instead of 1.5 s, using 190 and
+  300 MB of memory (30 and 70 MB on one thread). On one thread it is still
+  10-25% faster than before (mmft's own decoder instead of zlib-rs). Zero
+  padding after the last member is now accepted, as gzip does; gzip from
+  stdin is still read with zlib-rs on one thread.
 - zstd input (`.zst`, one or more frames, `zstd --long` included), detected
   from the bytes like gzip: a 600 Mb genome reads in 1.2 s, libzstd's own
   speed. It can't be indexed, like plain gzip. The library reads it with

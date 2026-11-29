@@ -193,7 +193,9 @@ pub fn file_compression(path: &Path) -> Result<Compression> {
 
 /// Opens `path` (`None` or `-` = stdin) as a decompressed byte stream,
 /// with the compression found. BGZF is inflated on `threads` threads
-/// ([`super::bgzf::ParReader`]); gzip and zstd on one, in the background.
+/// ([`super::bgzf::ParReader`]), and so is a plain gzip file (its blocks
+/// found by guessing and checked, so the output is always what one decoder
+/// gives); gzip from stdin and zstd on one thread, in the background.
 ///
 /// ```no_run
 /// use std::io::Read;
@@ -208,7 +210,22 @@ pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>
     let mut raw: Box<dyn Read + Send> = match path {
         None => Box::new(io::stdin()),
         Some(p) if p.as_os_str() == "-" => Box::new(io::stdin()),
-        Some(p) => Box::new(File::open(p).with_context(|| format!("cannot open {}", p.display()))?),
+        Some(p) => {
+            let mut f = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;
+            let head = sniff(&mut f, 18)?;
+            // a plain gzip file is decoded from a map, on `threads` threads
+            if detect(&head)? == Compression::Gzip && f.metadata()?.is_file() {
+                // Safety: read-only map; as elsewhere, the file is assumed
+                // not to be truncated while it is read
+                if let Ok(map) = unsafe { memmap2::Mmap::map(&f) } {
+                    #[cfg(unix)]
+                    let _ = map.advise(memmap2::Advice::Sequential);
+                    let r = super::gzip::GzReader::new(map, threads);
+                    return Ok((Box::new(r), Compression::Gzip));
+                }
+            }
+            Box::new(io::Cursor::new(head).chain(f))
+        }
     };
     let head = sniff(&mut raw, 18)?;
     let comp = detect(&head)?;
@@ -322,6 +339,29 @@ pub(crate) mod tests {
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn gzip_files_and_records() {
+        use std::io::Write;
+        let fa = b">a x\nACGTTGCA\nAC\n>b\nGGG\n".repeat(20_000);
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+        e.write_all(&fa).unwrap();
+        let z = e.finish().unwrap();
+        let f = TempFile::new("gz", &z);
+        for threads in [1, 4] {
+            let (mut r, comp) = open(Some(&f.0), threads).unwrap();
+            assert_eq!(comp, Compression::Gzip);
+            let mut got = Vec::new();
+            r.read_to_end(&mut got).unwrap();
+            assert!(got == fa);
+            let mut rd = open_reader(Some(&f.0), threads).unwrap();
+            let mut n = 0;
+            while rd.next().unwrap().is_some() {
+                n += 1;
+            }
+            assert_eq!(n, 40_000);
         }
     }
 
