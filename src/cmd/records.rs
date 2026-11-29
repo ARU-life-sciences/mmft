@@ -2,10 +2,12 @@
 //! reverse, translate, head, rename, min.
 
 use super::pieces::{self, Plan, Pool};
+use super::reads::{self, Mate};
 use super::{write_record, Ctx, Files, Width, Wrap};
 use crate::io::fasta::{desc_of, id_of, Format, Record};
 use crate::io::output::{Out, Wrapping};
 use crate::io::scan::{self, FqRec};
+use crate::qual;
 use crate::seq;
 use crate::translate::{Code, TABLES};
 use anyhow::{bail, Context, Result};
@@ -57,7 +59,13 @@ pub struct FlattenArgs {
 #[derive(Args, Debug)]
 #[command(
     after_help = "IDs are the header up to the first space/tab. With -p/-f, reading a \
-file stops once every ID has been found (IDs are assumed unique)."
+file stops once every ID has been found (IDs are assumed unique). With --pairs (interleaved \
+mates), a pair is kept if either mate matches, and an ID may be given without its /1 or /2.
+
+Examples:
+  mmft grep -p chr1,chr2 genome.fa
+  mmft grep -f ids.txt -v reads.fq.gz          drop listed reads
+  mmft grep --pairs -f ids.txt pairs.fq.gz      listed pairs, both mates"
 )]
 pub struct GrepArgs {
     #[command(flatten)]
@@ -86,6 +94,10 @@ pub struct GrepArgs {
     /// Print the number of matching records per file instead of records
     #[arg(short = 'c', long)]
     pub count: bool,
+    /// Interleaved pairs: keep a pair if either mate matches (with -v, if
+    /// neither does); -c counts pairs
+    #[arg(long)]
+    pub pairs: bool,
     #[command(flatten)]
     pub wrap: Wrap,
 }
@@ -119,6 +131,19 @@ pub struct RegexArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(
+    after_help = "Filters (-m, -M, -Q) apply to each record as read (-m and -M after gap \
+removal). -Q keeps reads whose mean quality, the Phred score of their mean error probability \
+(Phred+33), is at least Q; a read of 150 bases all at Q37 passes -Q 37 (seqkit's rounding \
+drops it). With --pairs, the input is interleaved mates (R1, R2, R1, ...): a pair is kept \
+only if both mates pass, as fastp does, and the mates' IDs are checked.
+
+Examples:
+  mmft seq -m 1000 -i -w 0 asm.fa               >= 1 kb, bare IDs, one line each
+  mmft seq -Q 20 -m 50 reads.fq.gz              reads of mean Q >= 20 and >= 50 bases
+  mmft seq --pairs -Q 25 pairs.fq.gz            pairs whose mates both have mean Q >= 25
+  mmft seq -a reads.fq > reads.fa               FASTQ to FASTA"
+)]
 pub struct SeqArgs {
     #[command(flatten)]
     pub input: Files,
@@ -146,6 +171,13 @@ pub struct SeqArgs {
     /// Write FASTA even for FASTQ input (drop the qualities)
     #[arg(short = 'a', long)]
     pub fasta: bool,
+    /// Keep reads whose mean quality is at least Q (FASTQ): the Phred score
+    /// of their mean error probability, as seqkit seq -Q
+    #[arg(short = 'Q', long, value_name = "Q")]
+    pub min_qual: Option<f64>,
+    /// Interleaved pairs: keep a pair only if both mates pass the filters
+    #[arg(long)]
+    pub pairs: bool,
     #[command(flatten)]
     pub wrap: Wrap,
 }
@@ -181,6 +213,9 @@ pub struct HeadArgs {
     /// Number of records
     #[arg(short = 'n', long, value_name = "N", default_value_t = 10)]
     pub number: u64,
+    /// Interleaved pairs: -n counts pairs
+    #[arg(long)]
+    pub pairs: bool,
     #[command(flatten)]
     pub wrap: Wrap,
 }
@@ -302,6 +337,15 @@ impl Select {
         m != self.invert
     }
 
+    /// `hit` for a mate: its ID may also be listed without its /1 or /2.
+    fn hit_mate(&self, head: &[u8]) -> bool {
+        let key = reads::mate_key(head);
+        if key.len() < id_of(head).len() && self.ids.contains(key) {
+            return !self.invert;
+        }
+        self.hit(head)
+    }
+
     /// Can stop reading once every listed ID was seen.
     fn can_stop_early(&self) -> bool {
         !self.invert && self.re.is_none() && !self.ids.is_empty()
@@ -312,13 +356,56 @@ impl Select {
 /// the text length and hits up to it).
 type Hits = (Vec<u8>, u64, Vec<(Vec<u8>, usize, u64)>);
 
-fn run_select(ctx: &Ctx, files: &[PathBuf], sel: &Select, wrap: &Wrap, count: bool) -> Result<()> {
+fn run_select(
+    ctx: &Ctx,
+    files: &[PathBuf],
+    sel: &Select,
+    wrap: &Wrap,
+    count: bool,
+    pairs: bool,
+) -> Result<()> {
     let mut out = ctx.out()?;
     let mut buf = Vec::new();
     let mut w = Width::new(wrap, 80);
     let show = files.len() > 1;
     ctx.each_input(files, |lab, _, r| {
         let mut n = 0u64;
+        if pairs {
+            // a pair goes if either mate matches; with -v, each mate's
+            // "hit" is a non-match, so both must be
+            reads::pairs(
+                ctx,
+                r,
+                &mut w,
+                || (),
+                |_, t, m| {
+                    if !count {
+                        m.write_into(t);
+                    }
+                    sel.hit_mate(m.head)
+                },
+                |p| {
+                    let [x, y] = p.keep;
+                    if (sel.invert && x && y) || (!sel.invert && (x || y)) {
+                        n += 1;
+                        if !count {
+                            out.put(p.text[0])?;
+                            out.put(p.text[1])?;
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            if count {
+                if show {
+                    out.put(lab.as_bytes())?;
+                    out.byte(b'\t')?;
+                }
+                out.num(n)?;
+                out.byte(b'\n')?;
+            }
+            return Ok(());
+        }
         let mut found: HashSet<Vec<u8>> = HashSet::new();
         r.skip_counts();
         if r.peek_format()? == Some(Format::Fastq) {
@@ -414,7 +501,7 @@ pub fn grep(ctx: &Ctx, a: &GrepArgs) -> Result<()> {
         id_only: a.id_only,
         invert: a.invert,
     };
-    run_select(ctx, &a.input.files, &sel, &a.wrap, a.count)
+    run_select(ctx, &a.input.files, &sel, &a.wrap, a.count, a.pairs)
 }
 
 pub fn filter(ctx: &Ctx, a: &FilterArgs) -> Result<()> {
@@ -424,7 +511,7 @@ pub fn filter(ctx: &Ctx, a: &FilterArgs) -> Result<()> {
         id_only: false,
         invert: a.invert,
     };
-    run_select(ctx, &a.input.files, &sel, &a.wrap, false)
+    run_select(ctx, &a.input.files, &sel, &a.wrap, false, false)
 }
 
 pub fn regex(ctx: &Ctx, a: &RegexArgs) -> Result<()> {
@@ -434,26 +521,111 @@ pub fn regex(ctx: &Ctx, a: &RegexArgs) -> Result<()> {
         id_only: false,
         invert: a.invert,
     };
-    run_select(ctx, &a.input.files, &sel, &a.wrap, false)
+    run_select(ctx, &a.input.files, &sel, &a.wrap, false, false)
+}
+
+/// Whether a record of `len` bases (raw sequence `raw`) passes `seq`'s
+/// length filters, counted after gap removal if that was asked for.
+fn seq_passes(a: &SeqArgs, raw: &[u8], len: usize) -> bool {
+    if a.min_len.is_none() && a.max_len.is_none() {
+        return true;
+    }
+    let mut len = len as u64;
+    if a.remove_gaps {
+        len -= (seq::count_byte(raw, b'-') + seq::count_byte(raw, b'.')) as u64;
+    }
+    !(a.min_len.is_some_and(|m| len < m) || a.max_len.is_some_and(|m| len > m))
+}
+
+/// A read (or a FASTA record on one line) as `seq` writes it, added to
+/// `t`; false, writing nothing, if a filter drops it.
+fn seq_one(a: &SeqArgs, (s, q): &mut (Vec<u8>, Vec<u8>), t: &mut Vec<u8>, m: &Mate) -> bool {
+    if !seq_passes(a, m.seq, m.seq.len()) {
+        return false;
+    }
+    if let (Some(min), Some(x)) = (a.min_qual, m.qual) {
+        // a read with no bases has quality 0, as in seqkit; the margin
+        // keeps a read whose mean is the cutoff itself
+        if qual::mean(x).unwrap_or(0.0) < min - 1e-9 {
+            return false;
+        }
+    }
+    s.clear();
+    s.extend_from_slice(m.seq);
+    q.clear();
+    q.extend_from_slice(m.qual.unwrap_or_default());
+    let fq = m.qual.is_some();
+    if a.remove_gaps {
+        let mut k = 0;
+        for i in 0..s.len() {
+            if s[i] != b'-' && s[i] != b'.' {
+                s[k] = s[i];
+                if fq {
+                    q[k] = q[i];
+                }
+                k += 1;
+            }
+        }
+        s.truncate(k);
+        q.truncate(k.min(q.len()));
+    }
+    if a.upper {
+        s.make_ascii_uppercase();
+    } else if a.lower {
+        s.make_ascii_lowercase();
+    }
+    if a.revcomp {
+        seq::revcomp(s);
+        q.reverse();
+    }
+    let head = if a.id_only { id_of(m.head) } else { m.head };
+    if fq && !a.fasta {
+        pieces::fastq_into(t, head, s, q);
+    } else {
+        let width = if fq {
+            a.wrap.width.unwrap_or(0)
+        } else {
+            m.width
+        };
+        pieces::fasta_into(t, head, s, width);
+    }
+    true
+}
+
+/// `-Q` needs qualities.
+fn need_fastq(r: &mut crate::io::fasta::Reader, what: &str) -> Result<()> {
+    match r.peek_format()? {
+        Some(Format::Fasta) => bail!("{what} filters by base quality, so it needs FASTQ"),
+        _ => Ok(()),
+    }
 }
 
 pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
     let transform = a.upper || a.lower || a.revcomp || a.remove_gaps;
     let mut out = ctx.out()?;
     let mut w = Width::new(&a.wrap, 80);
-    // length as written out: gaps removed first if asked
-    let passes = |raw: &[u8], len: usize| {
-        if a.min_len.is_none() && a.max_len.is_none() {
-            return true;
-        }
-        let mut len = len as u64;
-        if a.remove_gaps {
-            len -= (seq::count_byte(raw, b'-') + seq::count_byte(raw, b'.')) as u64;
-        }
-        !(a.min_len.is_some_and(|m| len < m) || a.max_len.is_some_and(|m| len > m))
-    };
+    let passes = |raw: &[u8], len: usize| seq_passes(a, raw, len);
     let head_of = |head: &[u8]| if a.id_only { id_of(head) } else { head }.to_vec();
     ctx.each_input(&a.input.files, |_, _, r| {
+        if a.min_qual.is_some() {
+            need_fastq(r, "-Q")?;
+        }
+        if a.pairs {
+            return reads::pairs(
+                ctx,
+                r,
+                &mut w,
+                || (Vec::new(), Vec::new()),
+                |b, t, m| seq_one(a, b, t, m),
+                |p| {
+                    if p.both() {
+                        out.put(p.text[0])?;
+                        out.put(p.text[1])?;
+                    }
+                    Ok(true)
+                },
+            );
+        }
         if r.peek_format()? == Some(Format::Fastq) {
             // reads: transformed with their qualities, in parallel chunks
             let texts = Pool::default();
@@ -462,41 +634,14 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
                 ctx.threads,
                 || (Vec::new(), Vec::new()),
                 || texts.get(),
-                |(s, q): &mut (Vec<u8>, Vec<u8>), t: &mut Vec<u8>, rec: &FqRec| {
-                    if !passes(rec.seq, rec.seq.len()) {
-                        return;
-                    }
-                    s.clear();
-                    s.extend_from_slice(rec.seq);
-                    q.clear();
-                    q.extend_from_slice(rec.qual);
-                    if a.remove_gaps {
-                        let mut k = 0;
-                        for i in 0..s.len() {
-                            if s[i] != b'-' && s[i] != b'.' {
-                                s[k] = s[i];
-                                q[k] = q[i];
-                                k += 1;
-                            }
-                        }
-                        s.truncate(k);
-                        q.truncate(k);
-                    }
-                    if a.upper {
-                        s.make_ascii_uppercase();
-                    } else if a.lower {
-                        s.make_ascii_lowercase();
-                    }
-                    if a.revcomp {
-                        seq::revcomp(s);
-                        q.reverse();
-                    }
-                    let head = if a.id_only { id_of(rec.head) } else { rec.head };
-                    if a.fasta {
-                        pieces::fasta_into(t, head, s, a.wrap.width.unwrap_or(0));
-                    } else {
-                        pieces::fastq_into(t, head, s, q);
-                    }
+                |b: &mut (Vec<u8>, Vec<u8>), t: &mut Vec<u8>, rec: &FqRec| {
+                    let m = Mate {
+                        head: rec.head,
+                        seq: rec.seq,
+                        qual: Some(rec.qual),
+                        width: 0,
+                    };
+                    seq_one(a, b, t, &m);
                 },
                 |t| {
                     out.put(&t)?;
@@ -606,6 +751,8 @@ fn plain_seq(input: &Files, revcomp: bool, wrap: Wrap) -> SeqArgs {
         id_only: false,
         remove_gaps: false,
         fasta: false,
+        min_qual: None,
+        pairs: false,
         wrap,
     }
 }
@@ -757,7 +904,29 @@ pub fn head(ctx: &Ctx, a: &HeadArgs) -> Result<()> {
     let mut w = Width::new(&a.wrap, 80);
     let mut buf = Vec::new();
     let mut left = a.number;
-    if left > 0 {
+    if left > 0 && a.pairs {
+        ctx.each_input(&a.input.files, |_, _, r| {
+            if left == 0 {
+                return Ok(());
+            }
+            reads::pairs(
+                ctx,
+                r,
+                &mut w,
+                || (),
+                |_, t, m| {
+                    m.write_into(t);
+                    true
+                },
+                |p| {
+                    out.put(p.text[0])?;
+                    out.put(p.text[1])?;
+                    left -= 1;
+                    Ok(left > 0)
+                },
+            )
+        })?;
+    } else if left > 0 {
         ctx.each_input(&a.input.files, |_, _, r| {
             r.skip_counts();
             while left > 0 {

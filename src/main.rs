@@ -19,6 +19,8 @@ Examples:
   mmft extract -b genes.bed genome.fa           BED regions; strand '-' rows reverse-complemented
   mmft grep -p chr1,chr2 genome.fa              records by ID (-f ids.txt, -r REGEX, -v)
   mmft seq -m 1000 -i -w 0 asm.fa               length >= 1000, ID only, unwrapped
+  mmft trim -q 20 -m 50 reads.fq.gz             trim 3' ends below Q20, keep reads >= 50 bp
+  mmft seq --pairs -Q 25 pairs.fq.gz            interleaved pairs whose mates both have mean Q >= 25
   mmft wrap -w 60 asm.fa / mmft flatten asm.fa  multi-line / one-line FASTA
   mmft gaps asm.fa > gaps.bed                   N runs as BED
   mmft locate -p GAATTC genome.fa               motif hits (IUPAC ok, both strands) as BED
@@ -127,6 +129,12 @@ enum Cmd {
     Trans(cmd::records::TranslateArgs),
     /// First N records
     Head(cmd::records::HeadArgs),
+    /// Trim reads: low-quality ends (BWA/cutadapt -q), fixed bases; drop short reads
+    Trim(cmd::reads::TrimArgs),
+    /// Interleave two files of mates (R1, R2) into one: R1, R2, R1, R2, ...
+    Interleave(cmd::reads::InterleaveArgs),
+    /// Split interleaved pairs into two files of mates (-1, -2)
+    Deinterleave(cmd::reads::DeinterleaveArgs),
     /// Random sample of records: a number, a fraction, or a total size (seeded)
     Sample(cmd::reorder::SampleArgs),
     /// Sort records by length (longest first) or by name (natural order)
@@ -190,6 +198,9 @@ fn main() {
         Cmd::Translate(a) => records::translate(&ctx, a, "1"),
         Cmd::Trans(a) => records::translate(&ctx, a, "6"),
         Cmd::Head(a) => records::head(&ctx, a),
+        Cmd::Trim(a) => reads::trim(&ctx, a),
+        Cmd::Interleave(a) => reads::interleave(&ctx, a),
+        Cmd::Deinterleave(a) => reads::deinterleave(&ctx, a),
         Cmd::Sample(a) => reorder::sample(&ctx, a),
         Cmd::Sort(a) => reorder::sort(&ctx, a),
         Cmd::Dedup(a) => reorder::dedup(&ctx, a),

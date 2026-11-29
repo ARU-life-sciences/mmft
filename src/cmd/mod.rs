@@ -6,6 +6,7 @@ pub mod features;
 pub mod mask;
 pub mod motif;
 pub mod pieces;
+pub mod reads;
 pub mod records;
 pub mod reorder;
 pub mod report;

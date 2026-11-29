@@ -106,7 +106,7 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `names` | IDs, or full headers with `-f` |
 | `num` (`count`) | records and total bases per file |
 | `n50` | N50 per file |
-| `stats` | per file: count, total, GC%, N%, min/max, N50/L50, auN, N90/L90, contig count/N50/L50 (split at N runs, `-g`), gap count, soft-masked %; `-T` for one metric per line |
+| `stats` | per file: count, total, GC%, N%, min/max, N50/L50, auN, N90/L90, contig count/N50/L50 (split at N runs, `-g`), gap count, soft-masked %; FASTQ: Q20 %, Q30 %, mean quality; `-T` for one metric per line |
 | `gc` | GC fraction per record |
 | `comp` | per record: length, A C G T N other, GC%, soft-masked % |
 | `gaps` | N runs as BED (`-m` minimum length) |
@@ -121,16 +121,19 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `agp` | AGP 2.1 of a scaffolded FASTA: components between runs of at least `-g 10` Ns, named `ID:START-END` (`--contigs FILE` writes them too); `-u` makes 100-N runs U gaps, `-e` sets the linkage evidence; `-b X.agp` builds the scaffolds from an AGP and its components; `-c X.agp` checks an AGP against its FASTA (and components), listing problems by line |
 | `windows` (`sliding`) | windows of `-W N` bases every `-s N` (overlapping or not) as sequences, or `--bed`; `-F` full-size only, `-c` circular (across the origin); FASTQ keeps qualities |
 | `mask` | mask BED regions (`-b`), or the soft-masked bases (`--lower`): lowercase, or `--hard` N (`--char C`); `-v` masks the rest; keeps the line layout; FASTQ keeps qualities |
-| `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
+| `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c`; `--pairs` keeps pairs where either mate matches |
 | `filter`, `regex` | shorthands for `grep -f` and `grep -r` |
-| `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`), FASTQ to FASTA (`-a`) |
+| `seq` | rewrap (`-w`, `0` = one line), upper/lower case, reverse-complement, length filters (`-m`/`-M`), ID only (`-i`), remove gaps (`-g`), FASTQ to FASTA (`-a`), mean quality filter (`-Q`); `--pairs` keeps pairs whose mates both pass |
 | `wrap` | rewrite every sequence at `-w N` bases per line (default 60) |
 | `flatten` (`unwrap`) | every sequence on one line |
 | `reverse` (`revcomp`, `rc`) | reverse-complement (IUPAC aware) |
 | `translate` | any frames (`-f 1,-1` or `-f 6`), NCBI genetic codes (`-T 5`; `--list-tables`), ambiguous codons resolved where possible (GCN → A), `-x` drops a final stop |
-| `head` | first N records |
+| `head` | first N records (`--pairs`: pairs) |
+| `trim` | trim reads: low-quality ends (`-q 20` or `-q 10,20`, cutadapt's BWA algorithm), fixed bases (`-b`/`-e`), then drop short reads (`-m`); `--pairs` |
+| `interleave` | two files of mates (R1, R2) into one interleaved stream, checking the mates' IDs |
+| `deinterleave` | interleaved pairs into two files (`-1`, `-2`; `.gz` gives BGZF) |
 | `rename` | two-column map (`-m`), prefix (`-p`), numbering (`-N`), drop descriptions (`-i`), regex replacement in headers (`-e REGEX -r STR`, with `$1` and `{nr}`) |
-| `sample` | `-n` records, `-p` fraction or `-s` total bases; seeded and reproducible |
+| `sample` | `-n` records, `-p` fraction or `-s` total bases; seeded and reproducible; `--pairs` samples pairs |
 | `sort` | longest first, or by name in natural order (`-n`), `-r` reverses |
 | `dedup` | drop repeated sequences (case-insensitive; `-b` both strands) or IDs (`-n`) |
 | `merge` | concatenate all records into one, `-p` Ns between them, `-t` prints where each starts |
@@ -169,7 +172,7 @@ Options shared by every command:
 - A `>` only starts a record at the beginning of a line.
 - **FASTQ** in gives FASTQ out from the record commands (`grep`, `head`, `seq`,
   `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`, `windows`, `contigs`,
-  `mask`, `dust -m`);
+  `mask`, `dust -m`, `trim`, `interleave`, `deinterleave`);
   qualities follow cuts and reverse complements. `seq -a` writes FASTA.
 - **GenBank/EMBL** records become `>ACCESSION.VERSION DEFINITION` with the
   sequence uppercased (as Biopython and NCBI write them). They can't be
@@ -197,6 +200,14 @@ Options shared by every command:
   don't change the sequence, such as the ToL curation pipeline's 200-long U
   gaps and extra columns, or SALSA's trailing tabs and `yes` gaps with `na`
   evidence; `-b` builds such AGPs anyway.
+- **Qualities** are Phred+33. A read's mean quality (`seq -Q`, `stats`
+  mean_qual) is the Phred score of its mean error probability, as seqkit and
+  NanoPlot compute it, not the mean of its scores.
+- **Pairs:** `--pairs` (`seq`, `grep`, `head`, `sample`, `trim`) reads
+  interleaved mates (R1, R2, R1, R2, ...), as `interleave` writes them, and
+  keeps or drops both mates together. Mates must have the same ID but for a
+  `/1` or `/2` at its end, and their number must be even; anything else is an
+  error.
 - `grep -p/-f` stops reading a file once every requested ID has been found,
   because IDs are assumed unique.
 
@@ -213,6 +224,8 @@ mmft grep -f ids.txt -v reads.fq.gz           # drop listed reads (FASTQ stays F
 mmft dust asm.fa > dust.bed                   # low-complexity regions (sdust, dustmasker)
 mmft mask -b repeats.bed --hard asm.fa        # hard-mask repeats; --lower --hard: soft to N
 mmft seq -m 1000 -i -w 0 asm.fa               # >= 1 kb, bare IDs, one line each
+mmft trim -q 20 -m 50 reads.fq.gz             # 3' ends below Q20 off, then >= 50 bases (cutadapt -q)
+mmft interleave r1.fq.gz r2.fq.gz | mmft seq --pairs -Q 25 | mmft deinterleave -1 o1.fq -2 o2.fq
 mmft wrap asm.fa > wrapped.fa                 # 60 bases per line (-w 80 for 80)
 mmft flatten asm.fa.gz | paste - - | head     # one line each: ID and sequence side by side
 mmft translate -T 5 -x cds.fa                 # invertebrate mitochondrial code

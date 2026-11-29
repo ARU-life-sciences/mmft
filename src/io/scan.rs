@@ -20,6 +20,7 @@
 use super::bgzf;
 use super::fasta::{parse_error, Format, ParseErrorKind, Reader, Rest};
 use super::input::{self, Compression};
+use crate::qual::Qual;
 use crate::seq::{self, Comp};
 use anyhow::{bail, Context, Result};
 use memchr::memchr;
@@ -38,6 +39,8 @@ pub struct Want {
     /// line layout (for building indexes)
     #[doc(hidden)]
     pub lines: bool,
+    /// FASTQ base qualities: [`RecInfo::qual`]
+    pub qual: bool,
 }
 
 /// One record's summary, for [`records`].
@@ -54,6 +57,9 @@ pub struct RecInfo<'a> {
     pub runs: &'a [(u64, u64)],
     /// stream offset (uncompressed) of the first sequence byte
     pub offset: u64,
+    /// a FASTQ record's quality summary, if [`Want::qual`] (else None, and
+    /// always None for FASTA)
+    pub qual: Option<Qual>,
     /// the sequence's lines (`Want::lines`)
     #[doc(hidden)]
     pub lines: &'a LineSum,
@@ -403,6 +409,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Merger<F> {
                 comp: &a.seg.comp,
                 runs: &a.seg.runs,
                 offset: a.offset,
+                qual: None,
                 lines: &a.seg.lines,
             })?;
         }
@@ -484,6 +491,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Scan for Merger<F> {
                 comp: &p.comp,
                 runs: &runs[p.runs_from..next.runs_from],
                 offset,
+                qual: None,
                 lines: &p.lines,
             })?;
         }
@@ -604,6 +612,11 @@ fn fq_parse<E>(
     }
 }
 
+/// The quality summary of a quality line (without a trailing `\r`).
+fn qual_of(q: &[u8]) -> Qual {
+    Qual::of(q.strip_suffix(b"\r").unwrap_or(q))
+}
+
 /// Where the first record starting in chunk `d` probably is: an '@' at a
 /// line start whose line + 2 starts with '+'. None if no such line can be
 /// checked inside the chunk.
@@ -631,6 +644,7 @@ struct FqPart {
     /// first sequence byte, in the chunk
     seq: usize,
     seg: Seg,
+    qual: Option<Qual>,
 }
 
 /// Summary of a FASTQ chunk: the records from the guessed first record
@@ -650,7 +664,7 @@ fn fq_chunk(d: &[u8], ls: bool, want: Want) -> FqSum {
         return c;
     };
     let (heads, recs) = (&mut c.heads, &mut c.recs);
-    let (used, _) = fq_parse::<std::convert::Infallible>(&d[k..], false, |h, s, _| {
+    let (used, _) = fq_parse::<std::convert::Infallible>(&d[k..], false, |h, s, q| {
         let mut seg = Seg::default();
         seg.add(&d[k + s.start..k + s.end], want);
         let at = heads.len();
@@ -659,6 +673,7 @@ fn fq_chunk(d: &[u8], ls: bool, want: Want) -> FqSum {
             head: at..heads.len(),
             seq: k + s.start,
             seg,
+            qual: want.qual.then(|| qual_of(&d[k + q.start..k + q.end])),
         });
         Ok(())
     })
@@ -691,7 +706,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> FqMerger<F> {
     /// Passes on the whole records at the start of `carry` and drops them.
     fn drain(&mut self, eof: bool) -> Result<()> {
         let (want, off, carry, f) = (self.want, self.off, &self.carry, &mut self.f);
-        let (used, stop) = fq_parse(carry, eof, |h, s, _| {
+        let (used, stop) = fq_parse(carry, eof, |h, s, q| {
             let mut seg = Seg::default();
             seg.add(&carry[s.clone()], want);
             f(&RecInfo {
@@ -700,6 +715,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> FqMerger<F> {
                 comp: &seg.comp,
                 runs: &seg.runs,
                 offset: off + s.start as u64,
+                qual: want.qual.then(|| qual_of(&carry[q])),
                 lines: &seg.lines,
             })
         })?;
@@ -734,6 +750,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Scan for FqMerger<F> {
                     comp: &r.seg.comp,
                     runs: &r.seg.runs,
                     offset: d_off + r.seq as u64,
+                    qual: r.qual,
                     lines: &r.seg.lines,
                 })?;
             }
@@ -1064,6 +1081,24 @@ fn sequential<F>(mut r: Reader, want: Want, mut f: F) -> Result<()>
 where
     F: FnMut(&RecInfo) -> Result<()>,
 {
+    if want.qual && r.peek_format()? == Some(Format::Fastq) {
+        // whole records, for their qualities
+        while let Some(sp) = r.next_span()? {
+            let rec = r.record(&sp);
+            let mut seg = Seg::default();
+            seg.add(rec.seq, want);
+            f(&RecInfo {
+                head: rec.head,
+                len: seg.bases,
+                comp: &seg.comp,
+                runs: &seg.runs,
+                offset: r.seq_offset(),
+                qual: rec.qual.map(Qual::of),
+                lines: &seg.lines,
+            })?;
+        }
+        return Ok(());
+    }
     let mut head = Vec::new();
     while let Some(fmt) = r.next_header(&mut head)? {
         let mut seg = Seg::default();
@@ -1077,6 +1112,7 @@ where
             comp: &seg.comp,
             runs: &seg.runs,
             offset: r.seq_offset(),
+            qual: None,
             lines: &seg.lines,
         })?;
     }
@@ -1283,7 +1319,15 @@ where
 mod tests {
     use super::*;
 
-    type Rec = (Vec<u8>, u64, Comp, Vec<(u64, u64)>, u64, LineSum);
+    type Rec = (
+        Vec<u8>,
+        u64,
+        Comp,
+        Vec<(u64, u64)>,
+        u64,
+        LineSum,
+        Option<Qual>,
+    );
 
     fn serial(data: &[u8], want: Want) -> Vec<Rec> {
         let mut v = vec![];
@@ -1296,6 +1340,7 @@ mod tests {
                 r.runs.to_vec(),
                 r.offset,
                 r.lines.clone(),
+                r.qual,
             ));
             Ok(())
         })
@@ -1314,6 +1359,7 @@ mod tests {
                 comp: true,
                 runs: true,
                 lines: true,
+                qual: true,
             },
         ] {
             let want_v = serial(data, want);
@@ -1328,6 +1374,7 @@ mod tests {
                             r.runs.to_vec(),
                             r.offset,
                             r.lines.clone(),
+                            r.qual,
                         ));
                         Ok(())
                     });
@@ -1483,6 +1530,7 @@ mod tests {
                 r.runs.to_vec(),
                 r.offset,
                 r.lines.clone(),
+                r.qual,
             ));
             Ok(())
         });
@@ -1514,6 +1562,11 @@ mod tests {
                     comp: true,
                     runs: true,
                     lines: false,
+                    qual: false,
+                },
+                Want {
+                    qual: true,
+                    ..Want::default()
                 },
             ] {
                 let want_v = serial(data, want);

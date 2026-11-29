@@ -7,6 +7,7 @@ use crate::io::input;
 use crate::io::input::Inputs;
 use crate::io::output::Out;
 use crate::io::scan::{self, Want};
+use crate::qual::Qual;
 use crate::seq::{self, Comp};
 use anyhow::Result;
 use clap::Args;
@@ -50,6 +51,16 @@ pub struct PerRecordArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(
+    after_help = "For FASTQ, the last three columns are the share of bases with quality \
+at least 20 and at least 30, and the mean quality: the Phred score of the bases' mean error \
+probability, as seqkit stats -a reports them (Q20(%), Q30(%), AvgQual). Qualities are \
+Phred+33. They are NA for FASTA.
+
+Examples:
+  mmft stats asm.fa.gz
+  mmft stats -T reads_1.fq.gz reads_2.fq.gz    one metric per line, a column per file"
+)]
 pub struct StatsArgs {
     #[command(flatten)]
     pub input: Files,
@@ -231,6 +242,8 @@ struct Stats {
     contigs: u64,
     contig_n50: (u64, u64),
     gaps: u64,
+    /// FASTQ: the qualities of all bases
+    qual: Option<Qual>,
 }
 
 fn pct(x: u64, of: u64) -> f64 {
@@ -281,6 +294,7 @@ fn compute_stats(ctx: &Ctx, path: Option<&Path>, gap_min: u64) -> Result<Stats> 
     let mut contigs = Vec::new();
     let mut comp = Comp::default();
     let mut gaps = 0u64;
+    let mut qual: Option<Qual> = None;
     // a protein file has no gaps, so its N runs aren't even found; stdin
     // holds its first records until it can tell
     let mut protein = protein_file(path)?;
@@ -288,6 +302,7 @@ fn compute_stats(ctx: &Ctx, path: Option<&Path>, gap_min: u64) -> Result<Stats> 
         comp: true,
         runs: protein != Some(true),
         lines: false,
+        qual: true,
     };
     let (mut held, mut held_comp, mut held_len) = (Vec::new(), Comp::default(), 0u64);
     let mut split = |protein: bool, len: u64, runs: &[(u64, u64)]| {
@@ -297,6 +312,9 @@ fn compute_stats(ctx: &Ctx, path: Option<&Path>, gap_min: u64) -> Result<Stats> 
     scan::records(path, ctx.threads, want, |r| {
         lens.push(r.len);
         comp.add(r.comp);
+        if let Some(q) = &r.qual {
+            qual.get_or_insert_with(Qual::default).add(q);
+        }
         match protein {
             Some(p) => split(p, r.len, r.runs),
             None => {
@@ -335,10 +353,11 @@ fn compute_stats(ctx: &Ctx, path: Option<&Path>, gap_min: u64) -> Result<Stats> 
         contigs: contigs.len() as u64,
         contig_n50: nx(&contigs, ctotal, 50),
         gaps,
+        qual,
     })
 }
 
-const STATS_COLS: [&str; 17] = [
+const STATS_COLS: [&str; 20] = [
     "file",
     "n_seqs",
     "total_bp",
@@ -356,10 +375,13 @@ const STATS_COLS: [&str; 17] = [
     "contig_l50",
     "n_gaps",
     "masked_pct",
+    "q20_pct",
+    "q30_pct",
+    "mean_qual",
 ];
 
 fn stats_row(lab: &str, s: &Stats) -> Vec<String> {
-    vec![
+    let mut row = vec![
         lab.to_string(),
         s.n_seqs.to_string(),
         s.total.to_string(),
@@ -377,7 +399,18 @@ fn stats_row(lab: &str, s: &Stats) -> Vec<String> {
         s.contig_n50.1.to_string(),
         s.gaps.to_string(),
         format!("{:.2}", pct(s.comp.lower, s.total)),
-    ]
+    ];
+    // FASTQ only: the share of bases at Q20 and Q30 or better, and the
+    // mean quality (of the mean error probability), as seqkit stats -a
+    let q = s.qual.filter(|q| q.bases > 0);
+    let na = || "NA".to_string();
+    row.push(q.map_or_else(na, |q| format!("{:.2}", pct(q.q20, q.bases))));
+    row.push(q.map_or_else(na, |q| format!("{:.2}", pct(q.q30, q.bases))));
+    row.push(
+        q.and_then(|q| q.mean())
+            .map_or_else(na, |m| format!("{m:.2}")),
+    );
+    row
 }
 
 pub fn stats(ctx: &Ctx, a: &StatsArgs) -> Result<()> {
@@ -415,6 +448,7 @@ const COMP: Want = Want {
     comp: true,
     runs: false,
     lines: false,
+    qual: false,
 };
 
 pub fn gc(ctx: &Ctx, a: &PerRecordArgs) -> Result<()> {
@@ -471,6 +505,7 @@ pub fn gaps(ctx: &Ctx, a: &GapsArgs) -> Result<()> {
         comp: false,
         runs: true,
         lines: false,
+        qual: false,
     };
     let min = a.min_len.max(1);
     ctx.each_path(&a.input.files, |_, path| {

@@ -15,6 +15,29 @@
   writing takes 0.4 s, building 0.9 s and checking 0.8 s (2.0 s with the
   components); the ToL curation AGP of ilAmpPerf1 hap1 builds its curated
   FASTA byte for byte.
+- `stats` on FASTQ appends the share of bases at Q20 and Q30 or better and
+  the mean quality (`q20_pct`, `q30_pct`, `mean_qual`; NA for FASTA), the
+  same numbers as `seqkit stats -a`. It costs `stats` on 1.55M reads 0.04 s
+  (0.21 s instead of 0.17 s; seqkit takes 2.6 s).
+- `seq -Q Q` keeps reads whose mean quality (the Phred score of their mean
+  error probability, as seqkit `seq -Q`) is at least Q.
+- `trim`: low-quality ends (`-q 20`, or `-q 10,20` for both ends) with
+  cutadapt's BWA algorithm, fixed bases from the start and end (`-b`, `-e`),
+  then reads shorter than `-m` dropped. On 1.55M HiSeq reads its output is
+  cutadapt's, byte for byte, in 0.5 s (cutadapt -j 8: 3.7 s).
+- `interleave R1 R2` and `deinterleave -1 R1 -2 R2`: two files of mates to
+  one interleaved stream and back, checking that mates' IDs agree (but for
+  `/1`, `/2`) and their counts match. `interleave` writes what `seqtk
+  mergepe` does, in 1.9 s instead of 10.7 s.
+- `--pairs` for `seq`, `grep`, `head`, `sample` and `trim` reads interleaved
+  mates two at a time: `seq` and `trim` keep a pair only if both mates pass,
+  `grep` if either matches, `head -n` and `sample` count pairs. Reads still
+  run in parallel chunks. Paired trimming (`interleave | trim --pairs -q 20
+  -m 50 | deinterleave`) matches `cutadapt -q 20 -m 50 -o -p` in 2.1 s
+  instead of 5.6 s.
+- The library: `mmft::qual` (Q20/Q30 counts, mean quality, quality
+  trimming), and `Want::qual`, which gives the parallel scan's FASTQ
+  records their quality summary (`RecInfo::qual`).
 
 ## 0.5.1 (2026-11-29)
 

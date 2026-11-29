@@ -934,3 +934,182 @@ fn agp_writes_builds_and_checks() {
     assert!(err.contains("t starts with 12 Ns"), "{err}");
     assert!(!run_stdin(&["agp", "--contigs", p(&ctg)], Some(b">t\nA\n")).2);
 }
+
+#[test]
+fn fastq_quality_stats() {
+    let d = dir("fqstats");
+    let fq = d.join("q.fq");
+    // seqkit stats -a: Q20 75.00, Q30 25.00, AvgQual 15.19
+    fs::write(
+        &fq,
+        "@a\nACGTACGTAC\n+\n5555555555\n@b\nACGTACGTAC\n+\n?????+++++\n",
+    )
+    .unwrap();
+    let t = ok(&["stats", "-T", p(&fq)]);
+    let row = |k: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}\t")).map(str::to_string))
+            .unwrap()
+    };
+    assert_eq!(
+        (row("q20_pct"), row("q30_pct"), row("mean_qual")),
+        ("75.00".into(), "25.00".into(), "15.19".into())
+    );
+    // the same from a stream, and NA for FASTA
+    let (o, _, _) = run_stdin(&["stats", "-T"], Some(&fs::read(&fq).unwrap()));
+    assert!(o.contains("mean_qual\t15.19\n"));
+    let fa = d.join("a.fa");
+    fs::write(&fa, ">a\nACGT\n").unwrap();
+    let s = ok(&["stats", p(&fa)]);
+    let (head, row) = s.split_once('\n').unwrap();
+    assert!(head.ends_with("\tq20_pct\tq30_pct\tmean_qual"));
+    assert!(row.ends_with("\tNA\tNA\tNA\n"));
+}
+
+#[test]
+fn quality_filter_and_trim() {
+    let d = dir("qtrim");
+    let fq = d.join("q.fq");
+    // means: a 5.01 (I and #), b 40, c of 150 bases all Q37, e no bases (0)
+    let c = format!("@c\n{}\n+\n{}\n", "A".repeat(150), "F".repeat(150));
+    fs::write(
+        &fq,
+        format!("@a\nAC\n+\nI#\n@b\nACGT\n+\nIIII\n{c}@e\n\n+\n\n"),
+    )
+    .unwrap();
+    let ids = |s: String| {
+        s.lines()
+            .step_by(4)
+            .map(|l| l[1..].to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    assert_eq!(ids(ok(&["seq", "-Q", "5", p(&fq)])), "a,b,c");
+    assert_eq!(ids(ok(&["seq", "-Q", "6", p(&fq)])), "b,c");
+    assert_eq!(ids(ok(&["seq", "-Q", "37", p(&fq)])), "b,c"); // seqkit drops c
+    assert_eq!(ids(ok(&["seq", "-Q", "0", p(&fq)])), "a,b,c,e");
+    let fa = d.join("a.fa");
+    fs::write(&fa, ">a\nACGTACGT\nACGT\n").unwrap();
+    let (_, err, good) = run(&["seq", "-Q", "20", p(&fa)]);
+    assert!(!good && err.contains("needs FASTQ"));
+    // trim: cutadapt's example, qualities 42 40 26 27 8 7 11 4 2 3 at 10
+    let q: String = [42u8, 40, 26, 27, 8, 7, 11, 4, 2, 3]
+        .iter()
+        .map(|&x| (x + 33) as char)
+        .collect();
+    fs::write(&fq, format!("@r x\nACGTACGTAC\n+\n{q}\n@s\nAC\n+\n##\n")).unwrap();
+    assert_eq!(
+        ok(&["trim", "-q", "10", p(&fq)]),
+        format!("@r x\nACGT\n+\n{}\n@s\n\n+\n\n", &q[..4])
+    );
+    // fixed cuts first, then quality, then length
+    assert_eq!(
+        ok(&["trim", "-b", "1", "-e", "1", "-q", "10", "-m", "2", p(&fq)]),
+        format!("@r x\nCGT\n+\n{}\n", &q[1..4])
+    );
+    // both ends: Q2 and Q20 before Q40s go at 30
+    let f2 = d.join("f.fq");
+    fs::write(&f2, "@t\nACGTAC\n+\n#5IIII\n").unwrap();
+    assert_eq!(ok(&["trim", "-q", "30,10", p(&f2)]), "@t\nGTAC\n+\nIIII\n");
+    // FASTA: fixed cuts only, keeping the line width
+    assert_eq!(
+        ok(&["trim", "-b", "2", "-e", "1", p(&fa)]),
+        ">a\nGTACGTAC\nG\n"
+    );
+    assert!(!run(&["trim", "-q", "20", p(&fa)]).2);
+    assert!(!run(&["trim", "-q", "1,2,3", p(&fq)]).2);
+    assert!(!run(&["trim", p(&fq)]).2);
+}
+
+#[test]
+fn interleaved_pairs() {
+    let d = dir("pairs");
+    let (r1, r2) = (d.join("r1.fq"), d.join("r2.fq"));
+    fs::write(
+        &r1,
+        "@p1/1 a\nACGTAC\n+\nIIIIII\n@p2/1\nACGT\n+\n####\n@p3 1:N\nGG\n+\nII\n",
+    )
+    .unwrap();
+    fs::write(
+        &r2,
+        "@p1/2 b\nTTTT\n+\nIIII\n@p2/2\nCCCC\n+\nIIII\n@p3 2:N\nCC\n+\nII\n",
+    )
+    .unwrap();
+    let il = d.join("il.fq");
+    ok(&["interleave", "-o", p(&il), p(&r1), p(&r2)]);
+    let t = fs::read_to_string(&il).unwrap();
+    assert!(t.starts_with("@p1/1 a\nACGTAC\n+\nIIIIII\n@p1/2 b\nTTTT\n"));
+    // back again, plain and BGZF
+    let (o1, o2) = (d.join("o1.fq"), d.join("o2.fq.gz"));
+    ok(&["deinterleave", "-1", p(&o1), "-2", p(&o2), p(&il)]);
+    assert_eq!(fs::read(&o1).unwrap(), fs::read(&r1).unwrap());
+    assert_eq!(fs::read(&o2).unwrap()[..4], [0x1f, 0x8b, 8, 4]);
+    assert_eq!(ok(&["seq", p(&o2)]), fs::read_to_string(&r2).unwrap());
+    // a pair goes only if both mates pass; grep takes either, by mate key
+    let ids = |s: String| {
+        s.lines()
+            .step_by(4)
+            .map(|l| l[1..].split(' ').next().unwrap().to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let on = |args: &[&str]| ok(&[args, &[p(&il)]].concat());
+    let p12 = "p1/1,p1/2,p2/1,p2/2";
+    assert_eq!(ids(on(&["seq", "--pairs", "-m", "4"])), p12);
+    assert_eq!(ids(on(&["seq", "--pairs", "-Q", "20"])), "p1/1,p1/2,p3,p3");
+    assert_eq!(ids(on(&["grep", "--pairs", "-p", "p2"])), "p2/1,p2/2");
+    assert_eq!(ids(on(&["grep", "--pairs", "-p", "p2/2"])), "p2/1,p2/2");
+    assert_eq!(on(&["grep", "--pairs", "-c", "-v", "-p", "p2"]), "2\n");
+    assert_eq!(ids(on(&["head", "--pairs", "-n", "2"])), p12);
+    assert_eq!(ids(on(&["sample", "--pairs", "-n", "5"])), ids(t.clone()));
+    let trimmed = on(&["trim", "--pairs", "-q", "20", "-m", "3"]);
+    assert_eq!(trimmed.lines().count(), 8);
+    // not mates, an odd count, unequal files: errors
+    let (_, err, good) = run(&["seq", "--pairs", p(&r1)]);
+    assert!(!good && err.contains("not mates"), "{err}");
+    let odd = &t[..t.rfind("@p3 2:N").unwrap()];
+    let (_, err, good) = run_stdin(&["seq", "--pairs"], Some(odd.as_bytes()));
+    assert!(!good && err.contains("odd number"), "{err}");
+    fs::write(&r2, "@p1/2 b\nTTTT\n+\nIIII\n").unwrap();
+    let (_, err, good) = run(&["interleave", p(&r1), p(&r2)]);
+    assert!(!good && err.contains("ended after 1 records"), "{err}");
+    let mut both = vec!["deinterleave", "-1", p(&o1), "-2", p(&o2)];
+    both.extend(["-o", p(&il), p(&il)]);
+    assert!(!run(&both).2);
+}
+
+#[test]
+fn pairs_across_chunks_any_threads() {
+    // more than a 4 MiB chunk, so pairs are cut between chunks
+    let d = dir("pairschunks");
+    let il = d.join("il.fq");
+    let mut t = String::new();
+    let (mut x, a, c) = (7u64, 6364136223846793005u64, 1442695040888963407u64);
+    for i in 0..30_000 {
+        for m in 1..=2 {
+            x = x.wrapping_mul(a).wrapping_add(c);
+            let n = 40 + (x >> 59) as usize * 8;
+            // Q15 to Q40, so some reads pass -Q 24 and some don't
+            let q: String = (0..n)
+                .map(|k| (33 + 15 + ((x >> (k % 50)) % 26) as u8) as char)
+                .collect();
+            let s = &"ACGT".repeat(n / 4 + 1)[..n];
+            t += &format!("@r{i}/{m} c\n{s}\n+\n{q}\n");
+        }
+    }
+    fs::write(&il, &t).unwrap();
+    assert!(t.len() > 4 << 20);
+    for args in [
+        &["seq", "--pairs", "-Q", "24", "-m", "60"][..],
+        &["grep", "--pairs", "-r", "r[0-9]*7/"],
+        &["trim", "--pairs", "-q", "25", "-m", "50"],
+        &["sample", "--pairs", "-p", "0.3"],
+        &["sample", "--pairs", "-n", "100"],
+        &["head", "--pairs", "-n", "20000"],
+    ] {
+        let one = ok(&[&["-j", "1"], args, &[p(&il)]].concat());
+        let four = ok(&[&["-j", "4"], args, &[p(&il)]].concat());
+        assert!(one == four, "{args:?}");
+        assert!(!one.is_empty() && one.lines().count() % 8 == 0, "{args:?}");
+    }
+}
