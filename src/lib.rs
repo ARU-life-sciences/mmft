@@ -166,7 +166,8 @@
 //! [`io::bgzf`] reads and writes BGZF on several threads, and reads it at
 //! random through a `.gzi`; [`io::flat`] parses GenBank and EMBL entries
 //! with their features and locations; [`io::input`] opens and sniffs
-//! compressed input.
+//! compressed input; [`qual`] summarises and trims FASTQ base qualities
+//! (Q20/Q30, mean quality as seqkit computes it, cutadapt's trimming).
 //!
 //! Items hidden from these pages are the command's own plumbing; they may
 //! change in any release.
