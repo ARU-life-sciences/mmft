@@ -108,7 +108,7 @@ fn contig_spans(
 }
 
 /// Runs of N (either case) in a clean sequence.
-fn n_runs(seq: &[u8]) -> impl Iterator<Item = (u64, u64)> + '_ {
+pub(crate) fn n_runs(seq: &[u8]) -> impl Iterator<Item = (u64, u64)> + '_ {
     let mut i = 0;
     std::iter::from_fn(move || {
         let s = i + memchr::memchr2(b'N', b'n', &seq[i..])?;

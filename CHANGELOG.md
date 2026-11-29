@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- `agp`: AGP 2.1 for a scaffolded FASTA, with each sequence an object and the
+  stretches between gaps (runs of at least `-g` Ns, default 10 as NCBI's)
+  its components, named `ID:START-END` as `contigs` names them;
+  `--contigs FILE` writes the components too. `-u` makes runs of exactly 100
+  Ns gaps of unknown size (U), and `--gap-type`, `--linkage` and `-e` set the
+  gap columns (default `scaffold yes paired-ends`). `-b X.agp` builds the
+  objects from the components (through their `.fai` when fresh), and
+  `-c X.agp ASM [COMPONENTS]` checks an AGP's syntax and coordinates, that
+  its gaps are Ns in ASM and its components aren't, and that the components
+  hold the same bases, listing problems by line (exit code 1). On fMasArm1,
+  writing takes 0.4 s, building 0.9 s and checking 0.8 s (2.0 s with the
+  components); the ToL curation AGP of ilAmpPerf1 hap1 builds its curated
+  FASTA byte for byte.
+
 ## 0.5.1 (2026-11-29)
 
 - `locate -c` names the file in a first column when given several files,

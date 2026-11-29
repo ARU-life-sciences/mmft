@@ -1,5 +1,6 @@
 //! Subcommands. Each module holds the clap arguments and the implementation.
 
+pub mod agp;
 pub mod extract;
 pub mod features;
 pub mod mask;

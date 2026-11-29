@@ -844,3 +844,93 @@ fn sample_and_dedup_any_threads() {
     assert!(n(ok(&["dedup", "-b", p(&fa)])) < n(ok(&["dedup", p(&fa)])));
     assert!(n(ok(&["dedup", "-n", p(&fa)])) < 60_000);
 }
+
+#[test]
+fn agp_writes_builds_and_checks() {
+    let d = dir("agp");
+    let (asm, ctg, agp) = (d.join("asm.fa"), d.join("ctg.fa"), d.join("asm.agp"));
+    // a 12-N gap, a 3-N run (too short: stays in its contig), a 100-N gap
+    let s1 = format!(
+        "ACGTACGTAC{}GGGNNNTTTA{}CCCCAAAAGG",
+        "N".repeat(12),
+        "N".repeat(100)
+    );
+    fs::write(&asm, format!(">s1 desc\n{s1}\n>s2\nTTTTGGGG\n")).unwrap();
+    let text = ok(&[
+        "agp",
+        "-u",
+        "-e",
+        "proximity_ligation",
+        "--contigs",
+        p(&ctg),
+        p(&asm),
+    ]);
+    let e = "scaffold\tyes\tproximity_ligation";
+    assert_eq!(
+        text,
+        format!(
+            "##agp-version 2.1\n\
+             s1\t1\t10\t1\tW\ts1:1-10\t1\t10\t+\n\
+             s1\t11\t22\t2\tN\t12\t{e}\n\
+             s1\t23\t32\t3\tW\ts1:23-32\t1\t10\t+\n\
+             s1\t33\t132\t4\tU\t100\t{e}\n\
+             s1\t133\t142\t5\tW\ts1:133-142\t1\t10\t+\n\
+             s2\t1\t8\t1\tW\ts2:1-8\t1\t8\t+\n"
+        )
+    );
+    // the contigs are what `contigs` would name them
+    assert_eq!(
+        fs::read_to_string(&ctg).unwrap(),
+        ">s1:1-10\nACGTACGTAC\n>s1:23-32\nGGGNNNTTTA\n>s1:133-142\nCCCCAAAAGG\n>s2:1-8\nTTTTGGGG\n"
+    );
+    // without -u the 100-N run is an N gap
+    assert!(ok(&["agp", p(&asm)]).contains("\tN\t100\tscaffold\tyes\tpaired-ends\n"));
+    fs::write(&agp, &text).unwrap();
+    // built back: the same sequences, headers the object names
+    let back = format!(">s1\n{s1}\n>s2\nTTTTGGGG\n");
+    assert_eq!(ok(&["agp", "-b", p(&agp), p(&ctg)]), back);
+    ok(&["faidx", p(&ctg)]);
+    assert_eq!(ok(&["agp", "-b", p(&agp), p(&ctg)]), back); // through the .fai
+    assert_eq!(ok(&["agp", "-c", p(&agp), p(&asm), p(&ctg)]), "");
+    // a minus component, and ? as +
+    let rc = d.join("rc.agp");
+    fs::write(
+        &rc,
+        "x\t1\t4\t1\tW\ts1:1-10\t2\t5\t-\n\
+         x\t5\t14\t2\tN\t10\tscaffold\tyes\tmap\n\
+         x\t15\t16\t3\tW\ts2:1-8\t7\t8\t?\n",
+    )
+    .unwrap();
+    assert_eq!(
+        ok(&["agp", "-b", p(&rc), p(&ctg)]),
+        format!(">x\nTACG{}GG\n", "N".repeat(10))
+    );
+    // a broken AGP: problems by line, exit 1; -b refuses it
+    let bad = d.join("bad.agp");
+    fs::write(&bad, text.replace("s1\t23\t32\t3", "s1\t24\t32\t3")).unwrap();
+    let (out, err, success) = run(&["agp", "-c", p(&bad), p(&asm)]);
+    assert!(!success && err.contains("problem"), "{err}");
+    assert!(
+        out.contains(&format!("{}:4: starts at 24", p(&bad))),
+        "{out}"
+    );
+    assert!(!run(&["agp", "-b", p(&bad), p(&ctg)]).2);
+    // the FASTA disagreeing: a base where a gap should be, a changed base
+    let asm2 = d.join("asm2.fa");
+    let s1b = s1.replacen('N', "A", 1);
+    fs::write(&asm2, format!(">s1\n{s1b}\n>s2\nTTTTGGGA\n")).unwrap();
+    let (out, _, success) = run(&["agp", "-c", p(&agp), p(&asm2), p(&ctg)]);
+    assert!(!success);
+    assert!(out.contains(":3: gap s1:11-22 isn't all N"), "{out}");
+    assert!(
+        out.contains(":7: component s2:1-8:1-8 (+) differs"),
+        "{out}"
+    );
+    // Ns at an end: a gap line and a warning; --contigs needs files
+    let (out, err, _) = run_stdin(&["agp"], Some(b">t\nNNNNNNNNNNNNACGT\n"));
+    assert!(out.ends_with(
+        "t\t1\t12\t1\tN\t12\tscaffold\tyes\tpaired-ends\nt\t13\t16\t2\tW\tt:13-16\t1\t4\t+\n"
+    ));
+    assert!(err.contains("t starts with 12 Ns"), "{err}");
+    assert!(!run_stdin(&["agp", "--contigs", p(&ctg)], Some(b">t\nA\n")).2);
+}
