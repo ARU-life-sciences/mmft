@@ -195,10 +195,11 @@ pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>
 }
 
 /// Opens `path` (`None`/`-` = stdin) as a [`super::fasta::Reader`], with
-/// BGZF inflated on `threads` threads. Uncompressed regular files are
+/// BGZF inflated on `threads` threads (at most
+/// [`super::bgzf::MAX_READER_THREADS`]). Uncompressed regular files are
 /// memory-mapped, so records are read in place without copying (the file
-/// must not be truncated while it is read). [`crate::open`] is this with
-/// the default thread count.
+/// must not be truncated while it is read). [`crate::open_with_threads`]
+/// is this for a path.
 pub fn open_reader(path: Option<&Path>, threads: usize) -> Result<super::fasta::Reader> {
     use super::fasta::Reader;
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {

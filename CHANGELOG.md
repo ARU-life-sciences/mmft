@@ -5,6 +5,13 @@
 - `locate -c` names the file in a first column when given several files,
   as `len` and `gc` do, so equal IDs in different files can be told apart;
   `-H` adds it for one file. BED output is unchanged.
+- Reading BGZF in order (record commands such as `seq` and `grep`, and the
+  library's `Reader`) keeps at most two 2 MiB jobs per thread in flight and
+  uses at most 8 inflate threads, which is all one reader can take: `seq`
+  on a 600 Mb `.fa.gz` with `-j 32` peaks at 77 MB instead of 333 MB, as
+  fast as before. Scans (`stats`, `len`, ...) are unchanged.
+- The library: `mmft::open_with_threads(path, n)` sets how many threads
+  inflate BGZF (`mmft::open` uses the default count).
 
 ## 0.5.0 (2026-11-29)
 

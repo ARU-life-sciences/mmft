@@ -50,6 +50,9 @@ use std::thread::{self, JoinHandle};
 
 /// Blocks handed to one worker at a time (~2 MiB uncompressed).
 const BLOCKS_PER_JOB: usize = 32;
+/// Most inflate threads a [`ParReader`] uses: one reader takes the data at
+/// about what 4 threads inflate (2.5 GB/s), so more only cost memory.
+pub const MAX_READER_THREADS: usize = 8;
 /// Max uncompressed payload per BGZF block (same as htslib).
 const BLOCK_DATA: usize = 0xff00;
 /// The 28-byte empty block htslib writes as an end-of-file marker.
@@ -176,16 +179,30 @@ pub struct ParReader {
     cur_len: usize,
     cur_pos: usize,
     pool: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// gives a job's credit back once its data has been read
+    credit: SyncSender<()>,
     done: bool,
 }
 
 impl ParReader {
-    /// Inflates the BGZF stream `inner` on `threads` worker threads, about
-    /// 2 MiB of blocks per job.
+    /// Inflates the BGZF stream `inner` on `threads` worker threads (at
+    /// most [`MAX_READER_THREADS`]), about 2 MiB of blocks per job. At most
+    /// two jobs per thread are in flight, whether queued, inflating or
+    /// waiting to be read, so memory stays under about 6 MiB per thread
+    /// (50 MiB at 8) however far ahead the workers could get.
     pub fn new(inner: Box<dyn Read + Send>, threads: usize) -> Self {
-        let threads = threads.max(1);
-        let (job_tx, job_rx) = sync_channel::<Job>(threads * 2);
-        let (res_tx, res_rx) = sync_channel::<(u64, Chunk)>(threads * 4);
+        let threads = threads.clamp(1, MAX_READER_THREADS);
+        // a job needs a credit to be issued, and its credit comes back when
+        // the reader has used it: whatever order jobs finish in, no more
+        // than `window` exist at once
+        let window = 2 * threads;
+        let (credit, credits) = sync_channel::<()>(window);
+        for _ in 0..window {
+            credit.send(()).expect("the receiver is alive");
+        }
+        let (job_tx, job_rx) = sync_channel::<Job>(window);
+        // one more slot, for the producer's error after a full window
+        let (res_tx, res_rx) = sync_channel::<(u64, Chunk)>(window + 1);
         let job_rx = Arc::new(Mutex::new(job_rx));
         let pool: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -251,6 +268,9 @@ impl ParReader {
                         }
                         Err(e) => {
                             if !blocks.is_empty() {
+                                if credits.recv().is_err() {
+                                    return;
+                                }
                                 let _ = job_tx.send(Job { seq, data, blocks });
                                 seq += 1;
                             }
@@ -260,7 +280,8 @@ impl ParReader {
                     }
                 }
                 if !blocks.is_empty() {
-                    if job_tx.send(Job { seq, data, blocks }).is_err() {
+                    // waits until the reader has used a job (or is gone)
+                    if credits.recv().is_err() || job_tx.send(Job { seq, data, blocks }).is_err() {
                         return;
                     }
                     seq += 1;
@@ -279,6 +300,7 @@ impl ParReader {
             cur_len: 0,
             cur_pos: 0,
             pool,
+            credit,
             done: false,
         }
     }
@@ -293,6 +315,8 @@ impl Read for ParReader {
             if self.cur.capacity() > 0 {
                 let buf = std::mem::take(&mut self.cur);
                 self.pool.lock().unwrap().push(buf);
+                // that job is used up: the producer may issue another
+                let _ = self.credit.send(());
             }
             let item = loop {
                 if let Some(x) = self.pending.remove(&self.next) {
@@ -745,5 +769,74 @@ impl Write for ParWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bgzf_of(data: &[u8]) -> Vec<u8> {
+        // tests run in parallel: a file of their own each
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "mmft-bgzf-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut w = ParWriter::new(Box::new(File::create(&path).unwrap()), 2, 1);
+        w.write_all(data).unwrap();
+        w.finish().unwrap();
+        drop(w);
+        let z = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        z
+    }
+
+    /// ~40 MB that compresses poorly: about 20 jobs, more than any window
+    fn noise() -> Vec<u8> {
+        (0..10_000_000u32)
+            .flat_map(|i| (i.wrapping_mul(2_654_435_761) >> 7).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn par_reader_keeps_order_whatever_the_threads() {
+        let data = noise();
+        let z = bgzf_of(&data);
+        // small reads, so the producer waits on the reader's credits
+        for threads in [1, 3, 8, 64] {
+            let mut r = ParReader::new(Box::new(io::Cursor::new(z.clone())), threads);
+            let (mut back, mut buf) = (Vec::with_capacity(data.len()), [0u8; 3000]);
+            loop {
+                let n = r.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                back.extend_from_slice(&buf[..n]);
+            }
+            assert!(back == data, "threads {threads}");
+        }
+    }
+
+    #[test]
+    fn par_reader_reports_a_late_error_and_stops_when_dropped() {
+        let data = noise();
+        let z = bgzf_of(&data);
+        // cut inside a block, many windows in: an error, not a hang
+        let cut = z[..z.len() * 3 / 4].to_vec();
+        for threads in [1, 4] {
+            let mut back = Vec::new();
+            let r = ParReader::new(Box::new(io::Cursor::new(cut.clone())), threads)
+                .read_to_end(&mut back);
+            assert!(r.is_err(), "threads {threads}");
+            assert!(data.starts_with(&back));
+        }
+        // dropped partway: the producer and workers see it and finish
+        let mut r = ParReader::new(Box::new(io::Cursor::new(z)), 2);
+        let mut buf = [0u8; 1 << 16];
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[..], &data[..1 << 16]);
+        drop(r);
     }
 }

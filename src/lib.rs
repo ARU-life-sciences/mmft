@@ -192,9 +192,10 @@ pub use io::scan::{fastq_map, fastq_records, records as scan, FqRec, RecInfo, Wa
 pub use seq::Comp;
 
 /// Opens a FASTA, FASTQ or GenBank/EMBL file (plain, gzip or BGZF; `-` for
-/// stdin) to read its records in order. BGZF is inflated on as many
-/// threads as [`util::default_threads`] gives; [`io::input::open_reader`]
-/// takes a thread count.
+/// stdin) to read its records in order. BGZF is inflated on
+/// [`util::default_threads`] threads, at most
+/// [`io::bgzf::MAX_READER_THREADS`] (8): one reader can't take the data
+/// faster than about 4 inflate. [`open_with_threads`] sets the count.
 ///
 /// A plain file is memory-mapped, so it must not be truncated or rewritten
 /// while it is read (as with any tool that maps files).
@@ -207,5 +208,28 @@ pub use seq::Comp;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn open(path: impl AsRef<std::path::Path>) -> anyhow::Result<Reader> {
-    io::input::open_reader(Some(path.as_ref()), util::default_threads())
+    open_with_threads(path, util::default_threads())
+}
+
+/// [`open`] with BGZF inflated on `threads` threads (at most
+/// [`io::bgzf::MAX_READER_THREADS`]). Read-ahead is two jobs of about 2 MiB
+/// per thread, so memory beyond the records themselves is about 6 MiB per
+/// thread. Plain files are memory-mapped and gzip is inflated on one
+/// thread, whatever `threads` is; `1` suits a program that already runs a
+/// reader per core.
+///
+/// ```no_run
+/// // one reader per file, side by side: a thread each is plenty
+/// let mut r = mmft::open_with_threads("genome.fa.gz", 1)?;
+/// let mut bases = 0;
+/// while let Some(rec) = r.next()? {
+///     bases += rec.seq_len();
+/// }
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn open_with_threads(
+    path: impl AsRef<std::path::Path>,
+    threads: usize,
+) -> anyhow::Result<Reader> {
+    io::input::open_reader(Some(path.as_ref()), threads)
 }

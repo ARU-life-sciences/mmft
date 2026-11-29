@@ -222,7 +222,8 @@ mmft seq ref.gb > ref.fa                      # GenBank to FASTA
 ## Library
 
 mmft's readers are a Rust library too: `mmft::open` and `Reader` read
-records in order (from the memory map or buffer, without copying);
+records in order (from the memory map or buffer, without copying;
+`open_with_threads` sets how many threads inflate BGZF);
 `mmft::fastq_map` runs a function on every read on all threads and hands the
 results back in order (`fastq_records` is its full form); `mmft::scan`
 summarises every record (length, composition, N runs) on all threads;
