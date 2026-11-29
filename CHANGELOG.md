@@ -1,7 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-11-29)
 
+### New commands and options
+
+- `features` reads GFF3 and GTF (recognised from the content) with the
+  genome from `-G FASTA` (plain, gzip or BGZF; through its `.fai`/`.gzi`
+  when fresh) or a `##FASTA` section: spliced CDS per transcript (the
+  default; as `gffread -x`), proteins (`-p`; `gffread -y`), transcripts
+  from their exons with `CDS=START-END` (`-t exon`; `gffread -w`), and
+  genes or any other type as their span. `-g` matches IDs with or without
+  `gene:`/`rna-` prefixes, Name, gene, gene_id and locus_tag; `-l` lists
+  the records. On Arabidopsis (Ensembl Plants 63 and NCBI RefSeq), the
+  48,321 CDS and proteins and 54,013 transcripts are gffread's, 3x faster
+  (0.8 s instead of 2.9 s); on NCBI's annotation 5x (2.0 s instead of
+  10.2 s), and mmft also cuts the trans-spliced organelle genes (rps12,
+  nad1, nad2, nad5) that gffread gets wrong or stops at.
 - `agp`: AGP 2.1 for a scaffolded FASTA, with each sequence an object and the
   stretches between gaps (runs of at least `-g` Ns, default 10 as NCBI's)
   its components, named `ID:START-END` as `contigs` names them;
@@ -15,13 +29,6 @@
   writing takes 0.4 s, building 0.9 s and checking 0.8 s (2.0 s with the
   components); the ToL curation AGP of ilAmpPerf1 hap1 builds its curated
   FASTA byte for byte.
-- `stats` on FASTQ appends the share of bases at Q20 and Q30 or better and
-  the mean quality (`q20_pct`, `q30_pct`, `mean_qual`; NA for FASTA), the
-  same numbers as `seqkit stats -a`. On 2M reads they cost `stats` 0.02 s
-  on 8 threads (0.16 s instead of 0.14 s; seqkit on 1.55M reads takes 2.6
-  s) and 0.34 s on one.
-- `seq -Q Q` keeps reads whose mean quality (the Phred score of their mean
-  error probability, as seqkit `seq -Q`) is at least Q.
 - `trim`: low-quality ends (`-q 20`, or `-q 10,20` for both ends) with
   cutadapt's BWA algorithm, fixed bases from the start and end (`-b`, `-e`),
   then reads shorter than `-m` dropped. On 1.55M HiSeq reads its output is
@@ -36,21 +43,16 @@
   run in parallel chunks. Paired trimming (`interleave | trim --pairs -q 20
   -m 50 | deinterleave`) matches `cutadapt -q 20 -m 50 -o -p` in 2.1 s
   instead of 5.6 s.
-- The library: `mmft::qual` (Q20/Q30 counts, mean quality, quality
-  trimming), and `Want::qual`, which gives the parallel scan's FASTQ
-  records their quality summary (`RecInfo::qual`).
-- `features` reads GFF3 and GTF (recognised from the content) with the
-  genome from `-G FASTA` (plain, gzip or BGZF; through its `.fai`/`.gzi`
-  when fresh) or a `##FASTA` section: spliced CDS per transcript (the
-  default; as `gffread -x`), proteins (`-p`; `gffread -y`), transcripts
-  from their exons with `CDS=START-END` (`-t exon`; `gffread -w`), and
-  genes or any other type as their span. `-g` matches IDs with or without
-  `gene:`/`rna-` prefixes, Name, gene, gene_id and locus_tag; `-l` lists
-  the records. On Arabidopsis (Ensembl Plants 63 and NCBI RefSeq), the
-  48,321 CDS and proteins and 54,013 transcripts are gffread's, 3x faster
-  (0.8 s instead of 2.9 s); on NCBI's annotation 5x (2.0 s instead of
-  10.2 s), and mmft also cuts the trans-spliced organelle genes (rps12,
-  nad1, nad2, nad5) that gffread gets wrong or stops at.
+- `seq -Q Q` keeps reads whose mean quality (the Phred score of their mean
+  error probability, as seqkit `seq -Q`) is at least Q.
+- `stats` on FASTQ appends the share of bases at Q20 and Q30 or better and
+  the mean quality (`q20_pct`, `q30_pct`, `mean_qual`; NA for FASTA), the
+  same numbers as `seqkit stats -a`. On 2M reads they cost `stats` 0.02 s
+  on 8 threads (0.16 s instead of 0.14 s; seqkit on 1.55M reads takes 2.6
+  s) and 0.34 s on one.
+
+### Input
+
 - Plain (non-BGZF) gzip files are decompressed on several threads, as
   rapidgzip does: each thread guesses where a deflate block starts in its
   part of the file and decodes it with the 32 KiB before it unknown, and
@@ -61,15 +63,26 @@
   300 MB of memory (30 and 70 MB on one thread). On one thread it is still
   10-25% faster than before (mmft's own decoder instead of zlib-rs); gzip
   from stdin is still read with zlib-rs on one thread.
-- Bytes after the last gzip member that aren't another member (a list of
-  file names appended to a `cat` of `.gz` files, say) are ignored with a
-  warning, as gzip does, instead of failing the whole file; zero padding is
-  ignored silently. Something that starts like a member must still be one.
 - zstd input (`.zst`, one or more frames, `zstd --long` included), detected
   from the bytes like gzip: a 600 Mb genome reads in 1.2 s, libzstd's own
   speed. It can't be indexed, like plain gzip. The library reads it with
   the `zstd` feature, on by default; `io::input::Compression` gains `Zstd`
   and is now `#[non_exhaustive]`.
+- Bytes after the last gzip member that aren't another member (a list of
+  file names appended to a `cat` of `.gz` files, say) are ignored with a
+  warning, as gzip does, instead of failing the whole file; zero padding is
+  ignored silently. Something that starts like a member must still be one.
+
+### The library
+
+- The library: `mmft::qual` (Q20/Q30 counts, mean quality, quality
+  trimming), and `Want::qual`, which gives the parallel scan's FASTQ
+  records their quality summary (`RecInfo::qual`).
+- Breaking for library users: `Want` and `RecInfo` gain a `qual` field
+  (build a `Want` with `..Default::default()`), and
+  `io::input::Compression` is `#[non_exhaustive]`, with a new `Zstd`.
+  `Indexed::open_or_build` reads regions through an index built in memory
+  when there is no `.fai` (as `agp -b` now does).
 
 ## 0.5.1 (2026-11-29)
 
