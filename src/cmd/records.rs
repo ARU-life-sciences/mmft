@@ -325,12 +325,10 @@ fn run_select(ctx: &Ctx, files: &[PathBuf], sel: &Select, wrap: &Wrap, count: bo
             // reads, in parallel chunks: each gives its output, hits, and
             // (to stop where the sequential reader would) where each listed
             // ID was found
-            let (rest, base) = r.take_rest();
             let texts = Pool::default();
             let early = sel.can_stop_early();
             scan::fastq_records(
-                rest,
-                base,
+                r,
                 ctx.threads,
                 || (),
                 || (texts.get(), 0u64, Vec::new()),
@@ -458,11 +456,9 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
     ctx.each_input(&a.input.files, |_, _, r| {
         if r.peek_format()? == Some(Format::Fastq) {
             // reads: transformed with their qualities, in parallel chunks
-            let (rest, base) = r.take_rest();
             let texts = Pool::default();
             return scan::fastq_records(
-                rest,
-                base,
+                r,
                 ctx.threads,
                 || (Vec::new(), Vec::new()),
                 || texts.get(),
@@ -1013,9 +1009,9 @@ pub fn rotate(ctx: &Ctx, a: &RotateArgs) -> Result<()> {
             bail!("empty motif");
         }
         mlen = up.len();
-        pats.push(super::motif::classes(&up)?);
+        pats.push(seq::motif_classes(&up)?);
         if a.both_strands {
-            pats.push(super::motif::classes(&seq::revcomp_of(&up))?);
+            pats.push(seq::motif_classes(&seq::revcomp_of(&up))?);
         }
     }
     let mut out = ctx.out()?;
@@ -1123,7 +1119,7 @@ mod tests {
             seq::strip_classify(s, &mut v);
             v
         };
-        let p = |s: &[u8]| super::super::motif::classes(s).unwrap();
+        let p = |s: &[u8]| crate::seq::motif_classes(s).unwrap();
         // across the origin: "GAT" starts at the last base
         let mut c = cl(b"ATCCCCG");
         assert_eq!(first_match(&mut c, &[p(b"GAT")]), Some((6, 0)));

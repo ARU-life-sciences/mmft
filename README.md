@@ -27,6 +27,22 @@ cargo install --path .
 
 ## Speed
 
+In brief, with the input page-cached on an 8-thread share of a farm node:
+
+| compared with | task | mmft is |
+|---|---|---:|
+| seqkit 2.10 | reports on a 600 Mb genome (lengths, stats) | 24-100x faster |
+| samtools 1.21 | building `.fai` / `.gzi` | 15-30x faster |
+| seqtk 1.4 | reports / transforms on the same genome | 16-100x / 3-12x faster |
+| FasterFASTA | 22 FASTA and FASTQ tasks (stats, FASTQ to FASTA, reverse complement, dedup, sample) | faster on all 22: 1.2-20x, typically 2x |
+| needletail 0.6 | reading records from Rust ([Library](#library)) | 1.1-3x on one thread, 6-34x on eight |
+
+FasterFASTA was run on 1.18M E. coli reads (plain, gzip and BGZF), 8M
+150 bp reads, the genome and Swiss-Prot, and gave the same output as mmft.
+With one thread each mmft was faster on all 22 tasks too (1.5-17x), and
+`dedup` used 114-168 MB of memory where FasterFASTA used 0.7-1.1 GB. The
+details:
+
 600 Mb fish genome (`fMasArm1`, 123 sequences, 80-column lines), page-cached,
 on an 8-thread share of a shared farm node, compared with mmft 0.3.2, seqkit
 2.10 and samtools 1.21:
@@ -202,6 +218,47 @@ mmft features -p -g clpP refs/*.gb > clpP.faa # one gene's proteins from GenBank
 mmft features -t all -l NC_000932.1.gb        # every feature as a table
 mmft seq ref.gb > ref.fa                      # GenBank to FASTA
 ```
+
+## Library
+
+mmft's readers are a Rust library too: `mmft::open` and `Reader` read
+records in order (from the memory map or buffer, without copying);
+`mmft::fastq_map` runs a function on every read on all threads and hands the
+results back in order (`fastq_records` is its full form); `mmft::scan`
+summarises every record (length, composition, N runs) on all threads;
+`Indexed` reads regions through `.fai`/`.gzi`; `Out` writes FASTA, FASTQ or
+BGZF; `seq`, `translate` and `Dust` hold the sequence kernels. Malformed
+input is a `ParseError` (what and where) inside the `anyhow::Error`. The
+library needs none of the command's dependencies:
+
+```toml
+[dependencies]
+mmft = { version = "0.5", default-features = false }
+```
+
+```rust
+let mut r = mmft::open("reads.fq.gz")?;
+while let Some(rec) = r.next()? {
+    let gc = rec.bases().iter().filter(|&&b| b == b'G' || b == b'C').count();
+    println!("{}\t{}\t{gc}", String::from_utf8_lossy(rec.id()), rec.seq_len());
+}
+```
+
+Against needletail 0.6, counting G and C in every record's sequence without
+line breaks (needletail's `seq()`, mmft's `bases()`; `scan` from its base
+composition), 8 threads where parallel:
+
+| input | needletail | `Reader` | `fastq_map` | `scan` |
+|---|---:|---:|---:|---:|
+| FASTQ, 1.18M E. coli reads | 0.45 s | 0.42 s | 0.07 s | 0.10 s |
+| FASTQ, 8M reads (2.6 GB) | 1.92 s | 1.79 s | 0.28 s | 0.42 s |
+| the same, BGZF | 6.06 s | 1.97 s | 0.66 s | 0.69 s |
+| E. coli reads, plain gzip | 1.24 s | 0.94 s | 0.93 s | 0.94 s |
+| FASTA, 600 Mb genome | 1.15 s | 0.88 s | | 0.03 s |
+| FASTA, Swiss-Prot | 0.36 s | 0.34 s | | 0.04 s |
+
+The crate documentation (`cargo doc --open --no-default-features`) has an
+example for each.
 
 ## Changes in 0.4.0
 

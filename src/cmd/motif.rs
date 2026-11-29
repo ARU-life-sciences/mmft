@@ -82,33 +82,6 @@ pub struct SkewArgs {
     pub window: usize,
 }
 
-/// A pattern as one IUPAC class set per position, matching the base
-/// classes of `seq::strip_classify` (A=1 C=2 G=4 T=8 N=16).
-pub(crate) fn classes(p: &[u8]) -> Result<Vec<u8>> {
-    p.iter()
-        .map(|&b| {
-            Ok(match b {
-                b'A' => 1,
-                b'C' => 2,
-                b'G' => 4,
-                b'T' | b'U' => 8,
-                b'R' => 1 | 4,
-                b'Y' => 2 | 8,
-                b'S' => 2 | 4,
-                b'W' => 1 | 8,
-                b'K' => 4 | 8,
-                b'M' => 1 | 2,
-                b'B' => 2 | 4 | 8,
-                b'D' => 1 | 4 | 8,
-                b'H' => 1 | 2 | 8,
-                b'V' => 1 | 2 | 4,
-                b'N' => 1 | 2 | 4 | 8 | 16,
-                _ => bail!("pattern has a non-IUPAC character {:?}", b as char),
-            })
-        })
-        .collect()
-}
-
 struct Pattern {
     name: String,
     len: usize,
@@ -127,11 +100,11 @@ pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
         let minus = a.strand != Strand::Plus && !(pal && plus);
         let pi = pats.len();
         if plus {
-            scan_pats.push(classes(&up)?);
+            scan_pats.push(seq::motif_classes(&up)?);
             owner.push((pi, b'+'));
         }
         if minus {
-            scan_pats.push(classes(&rc)?);
+            scan_pats.push(seq::motif_classes(&rc)?);
             owner.push((pi, b'-'));
         }
         pats.push(Pattern {
@@ -521,12 +494,17 @@ mod tests {
             let n = cls.len();
             cls.resize(n + 64, 0);
             let mut v = vec![];
-            seq::motif_scan(&cls, n, &[classes(pat).unwrap()], |_, j, mut b| {
-                while b != 0 {
-                    v.push(j + b.trailing_zeros() as usize);
-                    b &= b - 1;
-                }
-            });
+            seq::motif_scan(
+                &cls,
+                n,
+                &[seq::motif_classes(pat).unwrap()],
+                |_, j, mut b| {
+                    while b != 0 {
+                        v.push(j + b.trailing_zeros() as usize);
+                        b &= b - 1;
+                    }
+                },
+            );
             v
         };
         assert_eq!(hits(b"AA", b"AAaA"), vec![0, 1, 2]);
@@ -534,7 +512,7 @@ mod tests {
         // N in a pattern matches N in the sequence; U matches T
         assert_eq!(hits(b"ANT", b"ANTA\nUT"), vec![0]);
         assert_eq!(hits(b"UU", b"TTU"), vec![0]);
-        assert!(classes(b"AXG").is_err());
+        assert!(seq::motif_classes(b"AXG").is_err());
     }
 
     #[test]

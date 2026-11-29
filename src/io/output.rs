@@ -1,4 +1,30 @@
 //! Buffered output to stdout or a file (`.gz`/`.bgz` = parallel BGZF).
+//!
+//! ```
+//! use mmft::Out;
+//!
+//! # let dir = std::env::temp_dir().join(format!("mmft-doc-out-{}", std::process::id()));
+//! # std::fs::create_dir_all(&dir)?;
+//! let fa = dir.join("out.fa.gz");
+//! let mut out = Out::open(Some(&fa), 4)?; // BGZF, on 4 threads
+//! out.fasta(b"chr1 renamed", b"ACGTACGTAC", 4)?; // 4 bases per line
+//! out.finish()?;
+//! let mut r = mmft::open(&fa)?;
+//! assert_eq!(r.next()?.unwrap().seq, b"ACGT\nACGT\nAC\n");
+//!
+//! // a table
+//! let tsv = dir.join("gc.tsv");
+//! let mut out = Out::open(Some(&tsv), 1)?;
+//! out.put(b"chr1\t")?;
+//! out.num(10u64)?;
+//! out.byte(b'\t')?;
+//! out.float(0.41666, 3)?; // as format!("{:.3}") rounds, but faster
+//! out.byte(b'\n')?;
+//! out.finish()?;
+//! assert_eq!(std::fs::read(&tsv)?, b"chr1\t10\t0.417\n");
+//! # std::fs::remove_dir_all(&dir)?;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 use super::bgzf::ParWriter;
 use anyhow::{Context, Result};
@@ -40,14 +66,16 @@ enum Sink {
     Bgzf(ParWriter),
 }
 
-/// Line-wrapping state for sequence written in pieces (`Out::put_wrapped`).
+/// Line-wrapping state for sequence written in pieces ([`Out::put_wrapped`]).
 pub struct Wrapping {
+    /// bases per line (0 = one line)
     pub width: usize,
     col: usize,
     any: bool,
 }
 
 impl Wrapping {
+    /// The state at the start of a sequence.
     pub fn new(width: usize) -> Self {
         Wrapping {
             width,
@@ -57,9 +85,24 @@ impl Wrapping {
     }
 }
 
+/// Buffered output of FASTA, FASTQ and tables, to stdout or a file; a file
+/// name ending `.gz`, `.bgz` or `.bgzf` is written as BGZF on several
+/// threads, so it can be indexed.
+///
+/// Writes collect in a 1 MiB buffer. Call [`Out::finish`] at the end: it
+/// flushes, writes the BGZF end-of-file marker and reports errors. An `Out`
+/// dropped without it (say, as an error propagates) still writes what it
+/// holds, ignoring errors, but a BGZF file gets no end-of-file marker, so
+/// htslib reports it as possibly truncated. After a failed write (a closed
+/// pipe, a full disk) nothing more is written.
+///
+/// `Out` is also an [`io::Write`], for `write!`. See the [module
+/// docs](self) for examples.
 pub struct Out {
     buf: Vec<u8>,
     sink: Sink,
+    /// neither finished nor failed: dropping it writes the buffer
+    live: bool,
 }
 
 /// stdout as an unbuffered file descriptor: std's stdout is line-buffered,
@@ -85,6 +128,7 @@ fn raw_stdout() -> Box<dyn Write> {
     Box::new(io::stdout())
 }
 
+/// Whether [`Out::open`] writes `p` as BGZF (it ends `.gz`, `.bgz` or `.bgzf`).
 pub fn is_compressed_name(p: &Path) -> bool {
     matches!(
         p.extension().and_then(|e| e.to_str()),
@@ -93,7 +137,9 @@ pub fn is_compressed_name(p: &Path) -> bool {
 }
 
 impl Out {
-    /// `None` or `-` = stdout. Names ending `.gz`/`.bgz` are BGZF-compressed.
+    /// Writes to `path`, or stdout for `None` or `-`. Names ending `.gz`,
+    /// `.bgz` or `.bgzf` are BGZF-compressed on `threads` threads (stdout
+    /// never is).
     pub fn open(path: Option<&Path>, threads: usize) -> Result<Out> {
         let sink = match path {
             None => Sink::Plain(raw_stdout()),
@@ -111,14 +157,29 @@ impl Out {
         Ok(Out {
             buf: Vec::with_capacity(CAP),
             sink,
+            live: true,
         })
     }
 
+    /// Writes to `w` (uncompressed), e.g. a file or a socket.
+    pub fn from_writer(w: Box<dyn Write>) -> Out {
+        Out {
+            buf: Vec::with_capacity(CAP),
+            sink: Sink::Plain(w),
+            live: true,
+        }
+    }
+
     fn sink_write(&mut self, b: &[u8]) -> io::Result<()> {
-        match &mut self.sink {
+        let r = match &mut self.sink {
             Sink::Plain(w) => w.write_all(b),
             Sink::Bgzf(w) => w.write_all(b),
+        };
+        if r.is_err() {
+            // after a failed write, more output would leave a gap
+            self.live = false;
         }
+        r
     }
 
     fn flush_buf(&mut self) -> io::Result<()> {
@@ -132,6 +193,7 @@ impl Out {
         Ok(())
     }
 
+    /// Writes bytes as they are.
     #[inline]
     pub fn put(&mut self, b: &[u8]) -> io::Result<()> {
         if self.buf.len() + b.len() > CAP {
@@ -144,6 +206,7 @@ impl Out {
         Ok(())
     }
 
+    /// Writes one byte.
     #[inline]
     pub fn byte(&mut self, b: u8) -> io::Result<()> {
         if self.buf.len() == CAP {
@@ -153,6 +216,7 @@ impl Out {
         Ok(())
     }
 
+    /// Writes an integer in decimal (`itoa`; any primitive integer type).
     #[inline]
     pub fn num<N: itoa::Integer>(&mut self, n: N) -> io::Result<()> {
         let mut b = itoa::Buffer::new();
@@ -189,6 +253,8 @@ impl Out {
         self.byte(b'\n')
     }
 
+    /// Writes a clean sequence as lines of `width` bases (0 = one line),
+    /// each ending in a newline; nothing for an empty sequence.
     pub fn seq_lines(&mut self, seq: &[u8], width: usize) -> io::Result<()> {
         if seq.is_empty() {
             return Ok(());
@@ -211,7 +277,35 @@ impl Out {
     }
 
     /// Writes sequence bases wrapped at `wrap.width` (0 = one line),
-    /// continuing the line `wrap` was left on. End with `end_wrapped`.
+    /// continuing the line `wrap` was left on. End with
+    /// [`Out::end_wrapped`]. With [`crate::Reader::next_header`], this
+    /// rewraps sequences of any length in little memory:
+    ///
+    /// ```
+    /// use mmft::io::output::{Out, Wrapping};
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("mmft-doc-wrap-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// # let path = dir.join("wrapped.fa");
+    /// let fa = b">a\nACGTA\nCG\n>b\nTT\n".to_vec();
+    /// let mut r = mmft::Reader::new(std::io::Cursor::new(fa));
+    /// let mut out = Out::open(Some(&path), 1)?;
+    /// let (mut head, mut bases) = (Vec::new(), Vec::new());
+    /// while let Some(fmt) = r.next_header(&mut head)? {
+    ///     out.header_line(&head)?;
+    ///     let mut wrap = Wrapping::new(3);
+    ///     r.stream_seq(fmt, |chunk| {
+    ///         bases.clear();
+    ///         mmft::seq::strip_newlines(chunk, &mut bases);
+    ///         Ok(out.put_wrapped(&bases, &mut wrap)?)
+    ///     })?;
+    ///     out.end_wrapped(&mut wrap)?;
+    /// }
+    /// out.finish()?;
+    /// assert_eq!(std::fs::read(&path)?, b">a\nACG\nTAC\nG\n>b\nTT\n");
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     #[inline]
     pub fn put_wrapped(&mut self, mut s: &[u8], wrap: &mut Wrapping) -> io::Result<()> {
         wrap.any |= !s.is_empty();
@@ -294,10 +388,24 @@ impl Out {
 
     /// Flushes everything; for BGZF output also writes the EOF block.
     pub fn finish(mut self) -> io::Result<()> {
+        self.live = false;
         self.flush_buf()?;
         match &mut self.sink {
             Sink::Plain(w) => w.flush(),
             Sink::Bgzf(w) => w.finish(),
+        }
+    }
+}
+
+impl Drop for Out {
+    fn drop(&mut self) {
+        // not finished: write what is buffered; a BGZF sink then writes its
+        // last blocks as it drops, without the EOF marker
+        if self.live {
+            let _ = self.flush_buf();
+            if let Sink::Plain(w) = &mut self.sink {
+                let _ = w.flush();
+            }
         }
     }
 }
@@ -370,7 +478,72 @@ fn fixed(x: f64, prec: usize, b: &mut [u8; 64]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::fixed;
+    use super::{fixed, Out, CAP};
+    use crate::io::bgzf::{ParReader, EOF_BLOCK};
+    use std::io::{self, Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// Keeps what it is given; fails once more than `limit` bytes are asked.
+    struct Shared(Arc<Mutex<Vec<u8>>>, usize);
+
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let mut v = self.0.lock().unwrap();
+            if v.len() + b.len() > self.1 {
+                return Err(io::Error::other("full"));
+            }
+            v.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn shared(limit: usize) -> (Arc<Mutex<Vec<u8>>>, Box<Shared>) {
+        let v = Arc::new(Mutex::new(Vec::new()));
+        (Arc::clone(&v), Box::new(Shared(v, limit)))
+    }
+
+    /// Dropped unfinished, `Out` writes what it holds, unless a write failed.
+    #[test]
+    fn drop_writes_the_rest() {
+        let (got, w) = shared(usize::MAX);
+        let mut out = Out::from_writer(w);
+        out.fasta(b"a", b"ACGT", 0).unwrap();
+        drop(out);
+        assert_eq!(*got.lock().unwrap(), b">a\nACGT\n");
+
+        let (got, w) = shared(10);
+        let mut out = Out::from_writer(w);
+        assert!(out.put(&vec![b'A'; CAP + 100]).is_err());
+        out.put(b"more").unwrap();
+        drop(out);
+        assert!(got.lock().unwrap().is_empty());
+    }
+
+    /// BGZF dropped unfinished: every byte, but no EOF marker.
+    #[test]
+    fn bgzf_drop_leaves_out_eof() {
+        // several jobs and a partial one
+        let data: Vec<u8> = (0..1_500_000u32).flat_map(|i| i.to_le_bytes()).collect();
+        for finish in [true, false] {
+            let (got, w) = shared(usize::MAX);
+            let mut p = crate::io::bgzf::ParWriter::new(w, 3, 1);
+            p.write_all(&data).unwrap();
+            if finish {
+                p.finish().unwrap();
+            }
+            drop(p);
+            let z = got.lock().unwrap().clone();
+            assert_eq!(z.ends_with(&EOF_BLOCK), finish);
+            let mut back = Vec::new();
+            ParReader::new(Box::new(io::Cursor::new(z)), 2)
+                .read_to_end(&mut back)
+                .unwrap();
+            assert_eq!(back, data, "finish {finish}");
+        }
+    }
 
     fn check(x: f64) {
         let mut b = [0u8; 64];

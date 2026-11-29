@@ -8,12 +8,42 @@
 //!   offset, using a `.gzi` index (for `extract`/`faidx` on `.fa.gz`).
 //! * [`ParWriter`]: compresses output into BGZF blocks in parallel, so
 //!   `-o out.fa.gz` is both fast and indexable by `mmft faidx`/`samtools faidx`.
+//!
+//! ```
+//! use mmft::io::bgzf::{self, ParReader, ParWriter, RandomReader};
+//! use std::io::{Read, Write};
+//! use std::sync::Arc;
+//!
+//! # let dir = std::env::temp_dir().join(format!("mmft-doc-bgzf-{}", std::process::id()));
+//! # std::fs::create_dir_all(&dir)?;
+//! let path = dir.join("lines.txt.gz");
+//! let text: Vec<u8> = (0..200_000).flat_map(|i| format!("line {i}\n").into_bytes()).collect();
+//!
+//! // compress on 4 threads, at libdeflate level 6
+//! let mut w = ParWriter::new(Box::new(std::fs::File::create(&path)?), 4, 6);
+//! w.write_all(&text)?;
+//! w.finish()?;
+//!
+//! // and inflate on 4 (any gzip reader can read it too)
+//! let mut back = Vec::new();
+//! ParReader::new(Box::new(std::fs::File::open(&path)?), 4).read_to_end(&mut back)?;
+//! assert_eq!(back, text);
+//!
+//! // any range, through the block list (what a .gzi holds)
+//! let mut r = RandomReader::open(&path, Arc::new(bgzf::scan_blocks(&path)?))?;
+//! let mut part = Vec::new();
+//! r.read_at(1_000_000, 12, &mut part)?;
+//! assert_eq!(part, &text[1_000_000..1_000_012]);
+//! # std::fs::remove_dir_all(&dir)?;
+//! # Ok::<(), std::io::Error>(())
+//! ```
 
 use libdeflater::{CompressionLvl, Compressor, Decompressor};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -135,7 +165,9 @@ struct Job {
 
 type Chunk = io::Result<(Vec<u8>, usize)>;
 
-/// Parallel, order-preserving BGZF decompressor.
+/// Parallel, order-preserving BGZF decompressor: a [`Read`] of the
+/// uncompressed stream. A plain gzip stream that isn't BGZF is an error
+/// (use `flate2`, or [`super::input::open`], which picks).
 pub struct ParReader {
     rx: Receiver<(u64, Chunk)>,
     pending: BTreeMap<u64, Chunk>,
@@ -148,6 +180,8 @@ pub struct ParReader {
 }
 
 impl ParReader {
+    /// Inflates the BGZF stream `inner` on `threads` worker threads, about
+    /// 2 MiB of blocks per job.
     pub fn new(inner: Box<dyn Read + Send>, threads: usize) -> Self {
         let threads = threads.max(1);
         let (job_tx, job_rx) = sync_channel::<Job>(threads * 2);
@@ -295,21 +329,23 @@ impl Read for ParReader {
     }
 }
 
-/// Lists every block of a BGZF file as (compressed offset, uncompressed
 /// Inflates a BGZF stream on `threads` workers and runs `work` on each
 /// decompressed job (~2 MiB, whole blocks) right after inflating it, while
 /// it is still in cache; `consume` then gets each job's data and result in
 /// stream order. This is how scans of `.fa.gz` use every core, not just
 /// for decompression.
-pub fn par_map<O, W, C>(
+#[doc(hidden)]
+pub fn par_map<S, O, N, W, C>(
     inner: Box<dyn Read + Send>,
     threads: usize,
+    init: N,
     work: W,
     mut consume: C,
 ) -> anyhow::Result<()>
 where
     O: Send,
-    W: Fn(&[u8]) -> O + Sync,
+    N: Fn() -> S + Sync,
+    W: Fn(&mut S, &[u8]) -> O + Sync,
     C: FnMut(&[u8], O) -> anyhow::Result<()>,
 {
     let mut r = BufReader::with_capacity(1 << 20, inner);
@@ -351,8 +387,8 @@ where
     crate::par::ordered(
         threads,
         produce,
-        Decompressor::new,
-        |d, job: Job| -> io::Result<(Vec<u8>, usize, O)> {
+        || (Decompressor::new(), init()),
+        |(d, st), job: Job| -> io::Result<(Vec<u8>, usize, O)> {
             let total: usize = job.blocks.iter().map(|b| b.isize as usize).sum();
             let mut out = pool_ref.lock().unwrap().pop().unwrap_or_default();
             if out.len() < total {
@@ -369,7 +405,7 @@ where
                 )?;
                 o += n;
             }
-            let res = work(&out[..total]);
+            let res = work(st, &out[..total]);
             Ok((out, total, res))
         },
         |res| {
@@ -381,7 +417,10 @@ where
     )
 }
 
-/// offset), for writing a `.gzi`. Only headers are parsed; nothing is inflated.
+/// Lists every block of a BGZF file as (compressed offset, uncompressed
+/// offset), as [`read_gzi`] gives them and [`RandomReader`] takes them.
+/// Only headers are parsed; nothing is inflated, so this is fast even
+/// without a `.gzi`.
 pub fn scan_blocks(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut out = Vec::new();
@@ -404,8 +443,10 @@ pub fn scan_blocks(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     Ok(out)
 }
 
-/// Writes a `.gzi` index in htslib's format: a little-endian u64 count, then
-/// (compressed, uncompressed) u64 offset pairs for every block but the first.
+/// Writes a `.gzi` index in htslib's format (as `bgzip -r` does): a
+/// little-endian u64 count, then (compressed, uncompressed) u64 offset
+/// pairs for every block but the first. `blocks` is as [`scan_blocks`]
+/// gives it.
 pub fn write_gzi<W: Write>(w: &mut W, blocks: &[(u64, u64)]) -> io::Result<()> {
     let entries: Vec<&(u64, u64)> = blocks.iter().filter(|b| **b != (0, 0)).collect();
     w.write_all(&(entries.len() as u64).to_le_bytes())?;
@@ -416,6 +457,8 @@ pub fn write_gzi<W: Write>(w: &mut W, blocks: &[(u64, u64)]) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads a `.gzi` (from `bgzip -r`, `samtools faidx` or [`write_gzi`]) as
+/// the block list [`RandomReader`] takes, first block included.
 pub fn read_gzi(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     let mut raw = Vec::new();
     File::open(path)?.read_to_end(&mut raw)?;
@@ -449,6 +492,8 @@ pub struct RandomReader {
 }
 
 impl RandomReader {
+    /// Opens the BGZF file `path` with its block list (from [`read_gzi`] or
+    /// [`scan_blocks`]; shared, so several readers can use one).
     pub fn open(path: &Path, gzi: Arc<Vec<(u64, u64)>>) -> io::Result<Self> {
         Ok(RandomReader {
             file: BufReader::with_capacity(1 << 16, File::open(path)?),
@@ -511,17 +556,28 @@ impl RandomReader {
     }
 }
 
-/// Parallel BGZF compressor. Bytes written are cut into 0xff00-byte blocks,
-/// compressed by worker threads and written in order by a writer thread.
+/// Parallel BGZF compressor: a [`Write`]. Bytes written are cut into
+/// 0xff00-byte blocks, compressed by worker threads and written in order by
+/// a writer thread.
+///
+/// Call [`ParWriter::finish`] at the end: it writes the last block and the
+/// EOF marker, and reports write errors. Dropping a `ParWriter` without it
+/// still writes everything (ignoring errors) but leaves out the EOF marker,
+/// so htslib reports the file as possibly truncated: an unfinished file
+/// doesn't pass for a complete one.
 pub struct ParWriter {
     buf: Vec<u8>,
     seq: u64,
     tx: Option<SyncSender<(u64, Vec<u8>)>>,
     writer: Option<JoinHandle<io::Result<()>>>,
     workers: Vec<JoinHandle<()>>,
+    /// `finish` was called: the writer thread ends the file with the EOF block
+    complete: Arc<AtomicBool>,
 }
 
 impl ParWriter {
+    /// Compresses into `inner` on `threads` threads at libdeflate `level`
+    /// (0-12; anything else means 6, the default).
     pub fn new(inner: Box<dyn Write + Send>, threads: usize, level: i32) -> Self {
         let threads = threads.max(1);
         let lvl = CompressionLvl::new(level).unwrap_or_default();
@@ -552,6 +608,8 @@ impl ParWriter {
             }));
         }
         drop(out_tx);
+        let complete = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&complete);
         let writer = thread::spawn(move || -> io::Result<()> {
             let mut inner = inner;
             let mut pending = BTreeMap::new();
@@ -563,7 +621,9 @@ impl ParWriter {
                     next += 1;
                 }
             }
-            inner.write_all(&EOF_BLOCK)?;
+            if done.load(Ordering::Acquire) {
+                inner.write_all(&EOF_BLOCK)?;
+            }
             inner.flush()
         });
         ParWriter {
@@ -572,6 +632,7 @@ impl ParWriter {
             tx: Some(tx),
             writer: Some(writer),
             workers,
+            complete,
         }
     }
 
@@ -601,6 +662,13 @@ impl ParWriter {
 
     /// Flushes everything, writes the EOF marker and waits for the writer.
     pub fn finish(&mut self) -> io::Result<()> {
+        self.complete.store(true, Ordering::Release);
+        self.close()
+    }
+
+    /// Sends the last job, closes the pipeline and waits until everything
+    /// is written.
+    fn close(&mut self) -> io::Result<()> {
         self.send()?;
         self.tx = None;
         for w in self.workers.drain(..) {
@@ -652,6 +720,15 @@ fn compress_block(c: &mut Compressor, raw: &[u8], out: &mut Vec<u8>) -> io::Resu
     out[f + 4..f + 8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
     out.truncate(f + 8);
     Ok(())
+}
+
+impl Drop for ParWriter {
+    fn drop(&mut self) {
+        // not finished (and not failed): write the rest, without the EOF block
+        if self.writer.is_some() {
+            let _ = self.close();
+        }
+    }
 }
 
 impl Write for ParWriter {

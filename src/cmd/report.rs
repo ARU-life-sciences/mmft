@@ -3,13 +3,14 @@
 use super::{Ctx, Files};
 use crate::io::fai;
 use crate::io::fasta::id_of;
+use crate::io::input;
 use crate::io::input::Inputs;
 use crate::io::output::Out;
 use crate::io::scan::{self, Want};
-use crate::seq::Comp;
+use crate::seq::{self, Comp};
 use anyhow::Result;
 use clap::Args;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 
 #[derive(Args, Debug)]
@@ -52,7 +53,9 @@ pub struct PerRecordArgs {
 pub struct StatsArgs {
     #[command(flatten)]
     pub input: Files,
-    /// Shortest run of Ns that counts as a gap (splits contigs)
+    /// Shortest run of Ns that counts as a gap (splits contigs). A protein
+    /// file (its first 64 kb of sequence mostly letters other than A, C, G,
+    /// T, N) has no gaps: an N there is asparagine
     #[arg(short = 'g', long, value_name = "N", default_value_t = 1)]
     pub gap: u64,
     /// One metric per line (metric, then a column per file)
@@ -238,22 +241,79 @@ fn pct(x: u64, of: u64) -> f64 {
     }
 }
 
+/// Sequence judged for whether an input is protein.
+const SNIFF: u64 = 1 << 16;
+
+/// Whether `len` bases with composition `c` are protein: mostly letters
+/// other than A, C, G, T and N (whose N is asparagine, not a gap).
+/// Nucleotide sequence is that only when it is mostly IUPAC codes.
+fn is_protein(len: u64, c: &Comp) -> bool {
+    (len - c.acgt() - c.n) * 2 > len
+}
+
+/// Whether FASTA file `path` is protein, from its first `SNIFF` bases; None
+/// for stdin, which can't be read twice.
+fn protein_file(path: Option<&Path>) -> Result<Option<bool>> {
+    let Some(p) = path.filter(|p| p.as_os_str() != "-") else {
+        return Ok(None);
+    };
+    let (src, _) = input::open(Some(p), 1)?;
+    let mut b = Vec::new();
+    src.take(4 * SNIFF).read_to_end(&mut b)?;
+    if b.first() != Some(&b'>') {
+        return Ok(Some(false));
+    }
+    let (mut c, mut len) = (Comp::default(), 0u64);
+    for line in b.split(|&x| x == b'\n').filter(|l| !l.starts_with(b">")) {
+        if len >= SNIFF {
+            break;
+        }
+        let mut lc = Comp::default();
+        seq::composition(line, &mut lc);
+        len += line.len() as u64 - lc.nl;
+        c.add(&lc);
+    }
+    Ok(Some(is_protein(len, &c)))
+}
+
 fn compute_stats(ctx: &Ctx, path: Option<&Path>, gap_min: u64) -> Result<Stats> {
     let mut lens = Vec::new();
     let mut contigs = Vec::new();
     let mut comp = Comp::default();
     let mut gaps = 0u64;
+    // a protein file has no gaps, so its N runs aren't even found; stdin
+    // holds its first records until it can tell
+    let mut protein = protein_file(path)?;
     let want = Want {
         comp: true,
-        runs: true,
+        runs: protein != Some(true),
         lines: false,
+    };
+    let (mut held, mut held_comp, mut held_len) = (Vec::new(), Comp::default(), 0u64);
+    let mut split = |protein: bool, len: u64, runs: &[(u64, u64)]| {
+        let runs = if protein { &[][..] } else { runs };
+        gaps += contigs_of(len, runs, gap_min, &mut contigs);
     };
     scan::records(path, ctx.threads, want, |r| {
         lens.push(r.len);
         comp.add(r.comp);
-        gaps += contigs_of(r.len, r.runs, gap_min, &mut contigs);
+        match protein {
+            Some(p) => split(p, r.len, r.runs),
+            None => {
+                held.push((r.len, r.runs.to_vec()));
+                held_comp.add(r.comp);
+                held_len += r.len;
+                if held_len >= SNIFF {
+                    let p = is_protein(held_len, &held_comp);
+                    held.drain(..).for_each(|(l, ru)| split(p, l, &ru));
+                    protein = Some(p);
+                }
+            }
+        }
         Ok(())
     })?;
+    let p = is_protein(held_len, &held_comp);
+    held.drain(..).for_each(|(l, ru)| split(p, l, &ru));
     let total: u64 = lens.iter().sum();
     lens.sort_unstable_by(|a, b| b.cmp(a));
     contigs.sort_unstable_by(|a, b| b.cmp(a));

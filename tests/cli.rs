@@ -769,3 +769,68 @@ fn contigs_and_regex_rename() {
     );
     assert!(!run(&["rename", "-e", "x", p(&r)]).2);
 }
+
+/// `sample` and `dedup` give the same records on any thread count: FASTQ
+/// in parallel chunks (plain and BGZF), and memory-mapped FASTA a 4 MiB
+/// chunk per worker, with records (and duplicates) across chunk edges.
+#[test]
+fn sample_and_dedup_any_threads() {
+    let d = dir("sampdedup");
+    let (fa, fq) = (d.join("r.fa"), d.join("r.fq"));
+    let (mut a, mut q) = (String::new(), String::new());
+    for i in 0..60_000usize {
+        // every 7th record repeats an earlier one's sequence (or its
+        // reverse complement); every 11th an earlier ID
+        let src = if i % 7 == 3 { i / 2 } else { i };
+        let n = 20 + (src * 13) % 140;
+        let mut s: String = (0..n)
+            .map(|k| ['A', 'C', 'G', 'T'][(src * 5 + k * k) % 4])
+            .collect();
+        if i % 14 == 3 {
+            s = s
+                .chars()
+                .rev()
+                .map(|c| match c {
+                    'A' => 'T',
+                    'C' => 'G',
+                    'G' => 'C',
+                    _ => 'A',
+                })
+                .collect();
+        }
+        let id = if i % 11 == 5 { i / 3 } else { i };
+        let wrapped: Vec<&str> = s
+            .as_bytes()
+            .chunks(60)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        a += &format!(">r{id} n{i}\n{}\n", wrapped.join("\n"));
+        q += &format!("@r{id} n{i}\n{s}\n+\n{}\n", "I".repeat(n));
+    }
+    fs::write(&fa, &a).unwrap();
+    fs::write(&fq, &q).unwrap();
+    assert!(a.len() > 4 << 20 && q.len() > 4 << 20, "several chunks");
+    let gz = d.join("r.fq.gz");
+    ok(&["seq", "-o", p(&gz), p(&fq)]);
+    for args in [
+        &["sample", "-p", "0.3"][..],
+        &["sample", "-p", "0.3", "-w", "50"],
+        &["sample", "-n", "500"],
+        &["dedup"],
+        &["dedup", "-n"],
+        &["dedup", "-b"],
+        &["dedup", "-w", "0"],
+    ] {
+        for f in [&fa, &fq, &gz] {
+            let one = ok(&[&["-j", "1"], args, &[p(f)]].concat());
+            let four = ok(&[&["-j", "4"], args, &[p(f)]].concat());
+            assert!(one == four, "{args:?} on {}", f.display());
+            assert!(!one.is_empty());
+        }
+    }
+    // duplicates were found, and dropped the same way
+    let n = |s: String| s.lines().filter(|l| l.starts_with('>')).count();
+    assert!(n(ok(&["dedup", p(&fa)])) < 60_000);
+    assert!(n(ok(&["dedup", "-b", p(&fa)])) < n(ok(&["dedup", p(&fa)])));
+    assert!(n(ok(&["dedup", "-n", p(&fa)])) < 60_000);
+}

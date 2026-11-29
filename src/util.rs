@@ -1,9 +1,10 @@
-//! Small helpers: thread count, RNG, natural ordering, region parsing.
+//! Small helpers: the default thread count and natural ordering.
 
 use anyhow::{bail, Context, Result};
 use std::cmp::Ordering;
 
-/// Default worker threads: the LSF allocation if inside a job, else up to 4.
+/// Default worker threads: the LSF allocation inside an LSF job
+/// (`LSB_DJOB_NUMPROC`), else the available cores, at most 8.
 pub fn default_threads() -> usize {
     if let Some(n) = std::env::var("LSB_DJOB_NUMPROC")
         .ok()
@@ -18,6 +19,7 @@ pub fn default_threads() -> usize {
 
 /// xoshiro256** seeded through splitmix64: fast, reproducible, good enough
 /// for sampling.
+#[doc(hidden)]
 pub struct Rng([u64; 4]);
 
 impl Rng {
@@ -58,6 +60,12 @@ impl Rng {
 }
 
 /// "Natural" order: digit runs compare as numbers (chr2 < chr10).
+///
+/// ```
+/// let mut names = [&b"chr10"[..], b"chr2", b"chrX", b"chr1"];
+/// names.sort_by(|a, b| mmft::util::natural_cmp(a, b));
+/// assert_eq!(names, [&b"chr1"[..], b"chr2", b"chr10", b"chrX"]);
+/// ```
 pub fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
@@ -94,6 +102,7 @@ fn trim_zeros(s: &[u8]) -> &[u8] {
 }
 
 /// Parses "1,000" / "1000" / "1k" style positions.
+#[doc(hidden)]
 pub fn parse_pos(s: &str) -> Result<u64> {
     let t: String = s.chars().filter(|c| *c != ',' && *c != '_').collect();
     let (num, mult) = match t.chars().last().map(|c| c.to_ascii_lowercase()) {
@@ -112,6 +121,7 @@ pub fn parse_pos(s: &str) -> Result<u64> {
 }
 
 /// Parses "START-END" (1-based, inclusive). Either side may be empty.
+#[doc(hidden)]
 pub fn parse_range(s: &str) -> Result<(Option<u64>, Option<u64>)> {
     let s = s.trim();
     let Some((a, b)) = s.split_once('-') else {
@@ -139,6 +149,7 @@ pub fn parse_range(s: &str) -> Result<(Option<u64>, Option<u64>)> {
 }
 
 /// Parses a human size: 10Mb, 3k, 5G, 1500 (bases/bytes).
+#[doc(hidden)]
 pub fn parse_size(s: &str) -> Result<u64> {
     let t = s.trim().to_ascii_lowercase();
     let t = t.strip_suffix('b').unwrap_or(&t);

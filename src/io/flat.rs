@@ -1,19 +1,57 @@
 //! GenBank and EMBL flat files.
 //!
-//! [`ToFasta`] turns one into FASTA as it is read, so every command accepts
-//! `.gb`/`.gbk`/`.embl` (plain or compressed): the ID is the accession with
-//! its version (`VERSION` line; EMBL `AC` + `SV`), the description is the
-//! `DEFINITION`/`DE` text, and the sequence comes from `ORIGIN`/`SQ`,
-//! uppercased, as Biopython writes it. [`entries`] parses whole entries with
-//! their feature tables, for `mmft features`.
+//! [`crate::Reader`] reads them as FASTA, converted as they are read: the
+//! ID is the accession with its version (`VERSION` line; EMBL `AC` + `SV`),
+//! the description is the `DEFINITION`/`DE` text, and the sequence comes
+//! from `ORIGIN`/`SQ`, uppercased, as Biopython writes it. [`entries`]
+//! parses whole entries with their feature tables, and [`location`] turns a
+//! feature's location into stretches of sequence.
+//!
+//! ```
+//! use mmft::io::flat::{self, Span};
+//!
+//! let gb = b"\
+//! LOCUS       X1                        12 bp    DNA     circular BCT 01-JAN-2000
+//! DEFINITION  A test.
+//! ACCESSION   X1
+//! VERSION     X1.1
+//! FEATURES             Location/Qualifiers
+//!      CDS             complement(join(2..4,8..10))
+//!                      /gene=\"abc\"
+//!                      /pseudo
+//! ORIGIN
+//!         1 atgcatgcat gc
+//! //
+//! ";
+//! let mut entries = Vec::new();
+//! flat::entries(&gb[..], |e| {
+//!     entries.push(e);
+//!     Ok(())
+//! })?;
+//! let e = &entries[0];
+//! assert_eq!((&e.id[..], &e.definition[..], e.circular), (&b"X1.1"[..], &b"A test."[..], true));
+//! assert_eq!(e.seq, b"ATGCATGCATGC");
+//!
+//! let cds = &e.features[0];
+//! assert_eq!((cds.kind.as_str(), cds.qual("gene"), cds.qual("pseudo")), ("CDS", Some("abc"), Some("")));
+//! // in reading order along the CDS: the second stretch first
+//! assert_eq!(
+//!     flat::location(&cds.location)?,
+//!     [Span { start: 7, end: 10, minus: true }, Span { start: 1, end: 4, minus: true }]
+//! );
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 use anyhow::{bail, Context, Result};
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 
+/// Which flat-file format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
+    /// GenBank (`LOCUS` first)
     GenBank,
+    /// EMBL (`ID` first)
     Embl,
 }
 
@@ -29,6 +67,7 @@ pub fn sniff(d: &[u8]) -> Option<Kind> {
 }
 
 /// Reads a memory-mapped file from an offset.
+#[doc(hidden)]
 pub struct MapRead {
     map: Arc<memmap2::Mmap>,
     pos: usize,
@@ -198,6 +237,7 @@ fn seq_line(l: &[u8], out: &mut Vec<u8>) {
 }
 
 /// A GenBank/EMBL stream, read as FASTA.
+#[doc(hidden)]
 pub struct ToFasta<R> {
     r: R,
     kind: Kind,
@@ -295,13 +335,16 @@ impl<R: BufRead> Read for ToFasta<R> {
 /// One annotated feature.
 #[derive(Clone, Debug, Default)]
 pub struct Feature {
+    /// the feature key: `gene`, `CDS`, `tRNA`, ...
     pub kind: String,
+    /// the location as written, line breaks removed (see [`location`])
     pub location: String,
     /// qualifiers in file order, values unquoted (`/pseudo` has "")
     pub quals: Vec<(String, String)>,
 }
 
 impl Feature {
+    /// The value of the first qualifier `key` (no `/`), if there is one.
     pub fn qual(&self, key: &str) -> Option<&str> {
         self.quals
             .iter()
@@ -312,11 +355,15 @@ impl Feature {
 
 /// A whole entry.
 pub struct Entry {
+    /// the accession with its version, as `Reader` gives it
     pub id: Vec<u8>,
+    /// the `DEFINITION` (`DE`) text, joined onto one line
     pub definition: Vec<u8>,
+    /// the `LOCUS` (`ID`) line says the molecule is circular
     pub circular: bool,
     /// uppercase, no line breaks
     pub seq: Vec<u8>,
+    /// the feature table, in file order
     pub features: Vec<Feature>,
 }
 
@@ -488,8 +535,11 @@ pub fn entries<R: BufRead, F: FnMut(Entry) -> Result<()>>(mut r: R, mut f: F) ->
 /// One stretch of a location: 0-based half-open, on the minus strand or not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
+    /// first base, 0-based
     pub start: u64,
+    /// one past the last base
     pub end: u64,
+    /// on the minus strand: read it reverse-complemented
     pub minus: bool,
 }
 

@@ -1,4 +1,23 @@
-//! Byte-level sequence kernels: counting, newline stripping, complement.
+//! Byte-level sequence kernels: composition, newline stripping, reverse
+//! complement and IUPAC motif search.
+//!
+//! They take raw sequence (multi-line FASTA's line breaks and all) where
+//! that makes sense, so a [`crate::Record::seq`] can go straight in.
+//!
+//! ```
+//! use mmft::seq;
+//!
+//! let raw = b"ACGTN\nacgu\n";
+//! let mut comp = mmft::Comp::default();
+//! seq::composition(raw, &mut comp);
+//! assert_eq!((comp.acgt(), comp.gc(), comp.n, comp.lower, comp.nl), (8, 4, 1, 4, 2));
+//!
+//! let mut clean = Vec::new();
+//! seq::strip_newlines(raw, &mut clean);
+//! assert_eq!(clean, b"ACGTNacgu");
+//! seq::revcomp(&mut clean); // IUPAC aware, case kept, U read as T
+//! assert_eq!(clean, b"acgtNACGT");
+//! ```
 //!
 //! The counting loops are written so LLVM vectorises them (byte-wide lane
 //! accumulators, flushed every 255 iterations) and are compiled twice, once
@@ -72,29 +91,39 @@ multiversion! {
     }
 }
 
-/// Base composition counts. `t` includes `U`; `lower` counts soft-masked
-/// (lowercase) letters; `nl` counts line-break bytes.
+/// Base composition counts, from [`composition`]. Letters are counted in
+/// either case.
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Comp {
+    /// A
     pub a: u64,
+    /// C
     pub c: u64,
+    /// G
     pub g: u64,
+    /// T and U
     pub t: u64,
+    /// N
     pub n: u64,
+    /// lowercase (soft-masked) letters, of any kind
     pub lower: u64,
+    /// line-break bytes (`\n`, `\r`)
     pub nl: u64,
 }
 
 impl Comp {
-    /// Bases counted (bytes that are not line breaks), given the byte total.
+    /// G + C.
     pub fn gc(&self) -> u64 {
         self.g + self.c
     }
 
+    /// A + C + G + T: what `mmft gc` divides by, so GC% ignores N and
+    /// other IUPAC codes.
     pub fn acgt(&self) -> u64 {
         self.a + self.c + self.g + self.t
     }
 
+    /// Adds another count to this one (as for consecutive pieces).
     pub fn add(&mut self, o: &Comp) {
         self.a += o.a;
         self.c += o.c;
@@ -155,6 +184,7 @@ multiversion! {
 
 /// Position of the first `>` in `s` (None if absent) and the number of line
 /// breaks (`\n`, `\r`) before it, in one pass.
+#[doc(hidden)]
 #[inline]
 pub fn find_gt_count_nl(s: &[u8]) -> (Option<usize>, usize) {
     #[cfg(target_arch = "x86_64")]
@@ -229,6 +259,7 @@ unsafe fn find_gt_count_nl_avx2(s: &[u8]) -> (Option<usize>, usize) {
 
 /// Calls `f(p, cr)` for every `\n` in `s`, with its position and the
 /// number of `\r` bytes before it; returns the total number of `\r`.
+#[doc(hidden)]
 #[inline]
 pub fn line_ends<F: FnMut(usize, usize)>(s: &[u8], f: F) -> usize {
     #[cfg(target_arch = "x86_64")]
@@ -354,8 +385,20 @@ where
     Ok(())
 }
 
-/// Like `clean_pieces`, for the reverse complement: pieces come from the
-/// end of `raw`, each already reverse-complemented.
+/// Like [`clean_pieces`], for the reverse complement: pieces come from the
+/// end of `raw`, each already reverse-complemented, so writing them in
+/// turn writes the reverse complement of a sequence of any length.
+///
+/// ```
+/// let raw = b"AAACG\nTT\n";
+/// let (mut buf, mut rc) = (Vec::new(), Vec::new());
+/// mmft::seq::revcomp_pieces(raw, &mut buf, |piece| {
+///     rc.extend_from_slice(piece);
+///     Ok::<(), std::io::Error>(())
+/// })?;
+/// assert_eq!(rc, b"AACGTTT");
+/// # Ok::<(), std::io::Error>(())
+/// ```
 #[inline]
 pub fn revcomp_pieces<E, F>(raw: &[u8], buf: &mut Vec<u8>, mut f: F) -> Result<(), E>
 where
@@ -473,11 +516,61 @@ unsafe fn strip_avx2<const CLASSIFY: bool>(src: &[u8], dst: *mut u8) -> usize {
     o
 }
 
-/// Motif search over a classified sequence (`strip_classify`). `cls` must
+/// A motif as one class set per position, for [`motif_scan`]: A, C, G,
+/// T/U and the IUPAC codes (R, Y, S, W, K, M, B, D, H, V, N), uppercase.
+/// `N` also matches an N in the sequence; other codes match only A/C/G/T.
+/// Anything else is an error.
+pub fn motif_classes(p: &[u8]) -> anyhow::Result<Vec<u8>> {
+    p.iter()
+        .map(|&b| {
+            Ok(match b {
+                b'A' => 1,
+                b'C' => 2,
+                b'G' => 4,
+                b'T' | b'U' => 8,
+                b'R' => 1 | 4,
+                b'Y' => 2 | 8,
+                b'S' => 2 | 4,
+                b'W' => 1 | 8,
+                b'K' => 4 | 8,
+                b'M' => 1 | 2,
+                b'B' => 2 | 4 | 8,
+                b'D' => 1 | 4 | 8,
+                b'H' => 1 | 2 | 8,
+                b'V' => 1 | 2 | 4,
+                b'N' => 1 | 2 | 4 | 8 | 16,
+                _ => anyhow::bail!("pattern has a non-IUPAC character {:?}", b as char),
+            })
+        })
+        .collect()
+}
+
+/// Motif search over a classified sequence ([`strip_classify`]). `cls` must
 /// hold `n` classes followed by at least 32 + the longest pattern zero
-/// bytes. Each pattern is a class set per position. For every block of 32
-/// start positions, calls `f(pattern index, block start, hit bits)` when a
-/// pattern matches somewhere in the block (bit k = a hit at start + k).
+/// bytes. Each pattern is a class set per position ([`motif_classes`]).
+/// For every block of 32 start positions, calls `f(pattern index, block
+/// start, hit bits)` when a pattern matches somewhere in the block (bit k
+/// = a hit at start + k). Several patterns (a motif and its reverse
+/// complement, say) cost little more than one.
+///
+/// ```
+/// use mmft::seq;
+///
+/// let mut cls = Vec::new();
+/// seq::strip_classify(b"ACCCTAA\nCCCTAACCCTGAGG\n", &mut cls);
+/// let n = cls.len();
+/// let pats = [seq::motif_classes(b"CCCTRA")?]; // R = A or G
+/// cls.resize(n + 32 + pats[0].len(), 0);
+/// let mut hits = Vec::new();
+/// seq::motif_scan(&cls, n, &pats, |_pat, start, mut bits| {
+///     while bits != 0 {
+///         hits.push(start + bits.trailing_zeros() as usize);
+///         bits &= bits - 1;
+///     }
+/// });
+/// assert_eq!(hits, [1, 7, 13]);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn motif_scan<F: FnMut(usize, usize, u32)>(cls: &[u8], n: usize, pats: &[Vec<u8>], mut f: F) {
     let longest = pats.iter().map(|p| p.len()).max().unwrap_or(0);
     assert!(cls.len() >= n + longest + 32);
@@ -706,6 +799,7 @@ pub fn revcomp_of(s: &[u8]) -> Vec<u8> {
     s.iter().rev().map(|&b| COMPLEMENT[b as usize]).collect()
 }
 
+/// Whether `b` is N or n.
 #[inline]
 pub fn is_n(b: u8) -> bool {
     b | 0x20 == b'n'

@@ -4,23 +4,43 @@ version = "0.4.0"
 authors = ["Max Brown <max.carter-brown@aru.ac.uk>"]
 edition = "2021"
 license = "MIT"
-description = "A minimal, fast fasta toolkit."
-keywords = ["fasta", "bioinformatics", "genomics", "tools"]
-categories = ["command-line-utilities", "science"]
-documentation = "https://github.com/ARU-life-sciences/mmft"
+description = "A minimal, fast FASTA/FASTQ toolkit, and its parsers as a library."
+keywords = ["fasta", "fastq", "bioinformatics", "genomics", "parser"]
+categories = ["command-line-utilities", "science", "parser-implementations"]
+documentation = "https://docs.rs/mmft"
 repository = "https://github.com/ARU-life-sciences/mmft"
 rust-version = "1.80"
+# all that goes to crates.io, whatever else is in the working tree
+include = ["/src", "/tests", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [dependencies]
 anyhow = "1.0.94"
-clap = { version = "4.5.23", features = ["derive", "cargo", "wrap_help"] }
+clap = { version = "4.5.23", features = ["derive", "cargo", "wrap_help"], optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 itoa = "1.0"
 libdeflater = "1.25"
 memchr = "2.7"
 memmap2 = "0.9"
-regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"] }
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"], optional = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"], optional = true }
+
+[features]
+default = ["cli"]
+# the mmft command (the library alone needs none of these)
+cli = ["dep:clap", "dep:regex", "dep:xxhash-rust"]
+
+[[bin]]
+name = "mmft"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
+
+[package.metadata.docs.rs]
+# the library's docs; the command's code is hidden anyway
+no-default-features = true
 
 [dev-dependencies]
 

@@ -1,4 +1,31 @@
 //! `.fai` (+ `.gzi` for BGZF) indexes: reading, building, random access.
+//!
+//! The files are samtools' own, so an index made by `samtools faidx`,
+//! `mmft faidx` or [`build`] + [`write_fai`] works for all of them. Regions
+//! are read with an [`Indexed`] file and a [`Fetcher`] per thread.
+//!
+//! ```
+//! use mmft::io::fai;
+//!
+//! # let dir = std::env::temp_dir().join(format!("mmft-doc-fai-{}", std::process::id()));
+//! # std::fs::create_dir_all(&dir)?;
+//! let fa = dir.join("g.fa");
+//! std::fs::write(&fa, ">chr1\nACGTACGTAC\nGGGGCCCCTT\nA\n>chr2\nTTTT\n")?;
+//!
+//! // index it once
+//! let entries = fai::build(&fa, 1)?;
+//! fai::write_fai(&mut std::fs::File::create(fai::fai_path(&fa))?, &entries)?;
+//!
+//! // then read any region without reading the rest
+//! let idx = mmft::Indexed::open(&fa)?.expect("no fresh index");
+//! let chr1 = idx.entry(b"chr1").unwrap();
+//! assert_eq!(chr1.len, 21);
+//! let mut bases = Vec::new();
+//! idx.fetcher()?.fetch(chr1, 8, 14, &mut bases)?; // 0-based, half-open
+//! assert_eq!(bases, b"ACGGGG"); // across a line break
+//! # std::fs::remove_dir_all(&dir)?;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 use super::bgzf::{self, RandomReader};
 use super::fasta::{id_of, Format};
@@ -12,32 +39,44 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// One line of a `.fai`: a sequence and its layout in the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    /// the sequence ID
     pub name: Vec<u8>,
+    /// bases
     pub len: u64,
+    /// (uncompressed) byte offset of its first base
     pub offset: u64,
+    /// bases per line
     pub line_bases: u64,
+    /// bytes per line, line ending included
     pub line_width: u64,
 }
 
+/// A whole `.fai`.
 pub struct Fai {
+    /// entries in file order
     pub entries: Vec<Entry>,
+    /// position in `entries` by name
     pub by_name: HashMap<Vec<u8>, usize>,
 }
 
 impl Fai {
+    /// Position in `entries` of sequence `name`.
     pub fn get(&self, name: &[u8]) -> Option<usize> {
         self.by_name.get(name).copied()
     }
 }
 
+/// Where the `.fai` of `fasta` lives: `fasta` + `.fai`, as for samtools.
 pub fn fai_path(fasta: &Path) -> PathBuf {
     let mut s = fasta.as_os_str().to_owned();
     s.push(".fai");
     PathBuf::from(s)
 }
 
+/// Where the `.gzi` of a BGZF `fasta` lives: `fasta` + `.gzi`.
 pub fn gzi_path(fasta: &Path) -> PathBuf {
     let mut s = fasta.as_os_str().to_owned();
     s.push(".gzi");
@@ -55,6 +94,7 @@ fn fresh(fasta: &Path, index: &Path) -> bool {
     }
 }
 
+/// Reads a `.fai` (five columns). A FASTQ index (six) is an error.
 pub fn read_fai(path: &Path) -> Result<Fai> {
     let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut entries = Vec::new();
@@ -91,7 +131,8 @@ pub fn read_fai(path: &Path) -> Result<Fai> {
     Ok(Fai { entries, by_name })
 }
 
-/// The `.fai` for `fasta`, if present and not older than it.
+/// The `.fai` for `fasta`, if present and not older than it. An older one
+/// is ignored with a warning on stderr; a FASTQ index gives None.
 pub fn load_if_fresh(fasta: &Path) -> Result<Option<Fai>> {
     let p = fai_path(fasta);
     if !p.exists() {
@@ -113,8 +154,11 @@ pub fn load_if_fresh(fasta: &Path) -> Result<Option<Fai>> {
     Ok(Some(read_fai(&p)?))
 }
 
-/// A FASTA file with a usable index, for random access.
+/// A FASTA file with a usable index, for random access. It can be shared
+/// between threads, each reading through its own [`Fetcher`]. See the
+/// [module docs](self) for an example.
 pub struct Indexed {
+    /// the index
     pub fai: Fai,
     path: PathBuf,
     kind: Kind,
@@ -127,9 +171,11 @@ enum Kind {
     Bgzf(Arc<Vec<(u64, u64)>>),
 }
 
-/// Reads regions of an `Indexed` file; one per thread.
-pub enum Fetcher {
-    Plain(Option<Arc<memmap2::Mmap>>, Vec<u8>),
+/// Reads regions of an [`Indexed`] file; one per thread.
+pub struct Fetcher(Fetch);
+
+enum Fetch {
+    Plain(Option<Arc<memmap2::Mmap>>),
     Bgzf(RandomReader, Vec<u8>),
 }
 
@@ -140,8 +186,11 @@ impl Indexed {
         matches!(self.kind, Kind::Bgzf(_))
     }
 
-    /// Opens `fasta` with its index, if a usable one exists: `.fai` for plain
-    /// FASTA, `.fai` + `.gzi` for BGZF. Plain gzip can't be indexed.
+    /// Opens `fasta` with its index, if a usable one exists: a `.fai` no
+    /// older than the file, for plain FASTA or BGZF. None otherwise, and
+    /// for plain gzip or GenBank/EMBL, which can't be indexed. BGZF uses its
+    /// `.gzi` if fresh, or else lists the blocks itself (fast; nothing is
+    /// inflated).
     pub fn open(fasta: &Path) -> Result<Option<Indexed>> {
         let comp = input::file_compression(fasta)?;
         if comp == Compression::Gzip {
@@ -193,19 +242,27 @@ impl Indexed {
         }))
     }
 
+    /// The index entry of sequence `name`.
+    pub fn entry(&self, name: &[u8]) -> Option<&Entry> {
+        self.fai.get(name).map(|i| &self.fai.entries[i])
+    }
+
     /// A reader for regions (each thread needs its own).
     pub fn fetcher(&self) -> Result<Fetcher> {
-        Ok(match &self.kind {
-            Kind::Plain(m) => Fetcher::Plain(m.clone(), Vec::new()),
+        Ok(Fetcher(match &self.kind {
+            Kind::Plain(m) => Fetch::Plain(m.clone()),
             Kind::Bgzf(g) => {
-                Fetcher::Bgzf(RandomReader::open(&self.path, Arc::clone(g))?, Vec::new())
+                Fetch::Bgzf(RandomReader::open(&self.path, Arc::clone(g))?, Vec::new())
             }
-        })
+        }))
     }
 }
 
 impl Fetcher {
-    /// Appends bases `[start, end)` (0-based) of sequence `e` to `out`.
+    /// Appends bases `[start, end)` (0-based, half-open) of sequence `e` to
+    /// `out`, without line breaks. `end` is clipped to the sequence. For
+    /// BGZF, each read inflates the 64 KiB blocks it touches, and the last
+    /// is kept, so nearby reads in order are cheap.
     pub fn fetch(&mut self, e: &Entry, start: u64, end: u64, out: &mut Vec<u8>) -> Result<()> {
         let end = end.min(e.len);
         if start >= end {
@@ -217,12 +274,12 @@ impl Fetcher {
         let at = |p: u64| e.offset + (p / e.line_bases) * e.line_width + p % e.line_bases;
         let (from, to) = (at(start), at(end - 1) + 1);
         let stale = || anyhow::anyhow!("FASTA shorter than its .fai says (stale index?)");
-        let raw: &[u8] = match self {
-            Fetcher::Plain(m, _) => {
+        let raw: &[u8] = match &mut self.0 {
+            Fetch::Plain(m) => {
                 let m = m.as_deref().ok_or_else(stale)?;
                 m.get(from as usize..to as usize).ok_or_else(stale)?
             }
-            Fetcher::Bgzf(r, raw) => {
+            Fetch::Bgzf(r, raw) => {
                 raw.clear();
                 r.read_at(from, (to - from) as usize, raw)?;
                 raw
@@ -314,7 +371,10 @@ impl Lines {
 }
 
 /// Builds a `.fai` by reading `fasta` (plain or BGZF; stream offsets are
-/// uncompressed offsets, as htslib expects).
+/// uncompressed offsets, as htslib expects) on `threads` threads; write it
+/// with [`write_fai`]. As for samtools, a record whose lines differ in
+/// length (other than its last) and a repeated name are errors, and empty
+/// sequences are left out.
 pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
     if input::file_compression(fasta)? == Compression::Gzip {
         bail!(
@@ -372,6 +432,7 @@ pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
+/// Writes `entries` as a `.fai`.
 pub fn write_fai<W: std::io::Write>(w: &mut W, entries: &[Entry]) -> std::io::Result<()> {
     for e in entries {
         w.write_all(&e.name)?;

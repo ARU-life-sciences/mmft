@@ -9,15 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::thread;
 
+/// How a file is compressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compression {
+    /// not compressed
     Plain,
+    /// gzip (one or more members) that isn't BGZF: read on one thread
     Gzip,
+    /// BGZF (`bgzip`, htslib): read on several threads, and indexable
     Bgzf,
 }
 
 /// Reads a source on a background thread in large chunks, so decompression
 /// (or slow network-filesystem reads) overlaps with parsing.
+#[doc(hidden)]
 pub struct ThreadedReader {
     rx: Receiver<io::Result<(Vec<u8>, usize)>>,
     back: std::sync::mpsc::SyncSender<Vec<u8>>,
@@ -117,6 +122,18 @@ fn sniff<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
+/// Compression from the first bytes of a stream (18 are enough for BGZF).
+/// Other compressed formats (bzip2, xz, zstd) are an error that names them.
+///
+/// ```
+/// use mmft::io::input::{detect, Compression};
+///
+/// assert_eq!(detect(b">chr1\nACGT\n")?, Compression::Plain);
+/// assert_eq!(detect(&[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3])?, Compression::Gzip);
+/// assert_eq!(detect(&mmft::io::bgzf::EOF_BLOCK)?, Compression::Bgzf);
+/// assert!(detect(b"BZh91AY&SY").is_err());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn detect(head: &[u8]) -> Result<Compression> {
     if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b {
         return Ok(if bgzf::is_bgzf(head) {
@@ -143,7 +160,19 @@ pub fn file_compression(path: &Path) -> Result<Compression> {
     detect(&sniff(&mut f, 18)?)
 }
 
-/// Opens `path` (`None` or `-` = stdin) as a decompressed byte stream.
+/// Opens `path` (`None` or `-` = stdin) as a decompressed byte stream,
+/// with the compression found. BGZF is inflated on `threads` threads
+/// ([`super::bgzf::ParReader`]); gzip on one, in the background.
+///
+/// ```no_run
+/// use std::io::Read;
+///
+/// let (mut src, comp) = mmft::io::input::open(Some("reads.fq.gz".as_ref()), 4)?;
+/// let mut text = Vec::new();
+/// src.read_to_end(&mut text)?;
+/// println!("{comp:?}: {} bytes uncompressed", text.len());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>, Compression)> {
     let mut raw: Box<dyn Read + Send> = match path {
         None => Box::new(io::stdin()),
@@ -165,8 +194,11 @@ pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>
     Ok((r, comp))
 }
 
-/// Opens `path` (`None`/`-` = stdin) as a FASTA reader. Uncompressed regular
-/// files are memory-mapped, so records are read in place without copying.
+/// Opens `path` (`None`/`-` = stdin) as a [`super::fasta::Reader`], with
+/// BGZF inflated on `threads` threads. Uncompressed regular files are
+/// memory-mapped, so records are read in place without copying (the file
+/// must not be truncated while it is read). [`crate::open`] is this with
+/// the default thread count.
 pub fn open_reader(path: Option<&Path>, threads: usize) -> Result<super::fasta::Reader> {
     use super::fasta::Reader;
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
@@ -182,11 +214,18 @@ pub fn open_reader(path: Option<&Path>, threads: usize) -> Result<super::fasta::
             }
         }
     }
-    let (src, _) = open(path, threads)?;
-    Ok(Reader::new(src))
+    let (src, comp) = open(path, threads)?;
+    let mut r = Reader::from_stream(src);
+    if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
+        if comp == Compression::Bgzf && std::fs::metadata(p)?.is_file() {
+            r.set_bgzf(p);
+        }
+    }
+    Ok(r)
 }
 
 /// The inputs of a command: file paths, or stdin when none are given.
+#[doc(hidden)]
 pub struct Inputs {
     paths: Vec<PathBuf>,
 }

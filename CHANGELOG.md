@@ -29,8 +29,45 @@
   `seqtk cutN -n G -p <large>`.
 - `rename -e REGEX -r STR`: replaces every match in each header first (`$1`,
   `${name}` for groups, `{nr}` for the record number).
+- The library: `mmft::open`, `Reader` (any `Read`; `Record::bases` lends
+  the clean sequence where it can), `fastq_map` (a function on every read,
+  in parallel, results in order) and its full form `fastq_records`, `scan`,
+  `Indexed`, `Out`, BGZF, GenBank/EMBL features, `Dust` and the sequence
+  kernels (with `seq::motif_classes` for IUPAC motifs), every item
+  documented, with 32 tested examples. Malformed input is a `ParseError`
+  (kind and byte offset) inside the `anyhow::Error`, the same from the
+  sequential and the parallel readers. The command's own plumbing is hidden from the docs
+  and carries no stability promise. The command's dependencies (clap,
+  regex, xxhash) are behind the default `cli` feature, so
+  `default-features = false` gives the library alone.
+- A command that fails partway (a malformed record, say) now writes all the
+  output it produced before stopping: the last 1 MiB or so used to be lost,
+  and a `-o out.gz` file was often left empty. A BGZF file written that way
+  has no end-of-file marker, so htslib reports it as possibly truncated;
+  the exit code is still 1. In the library, an `Out` or `bgzf::ParWriter`
+  dropped without `finish` writes its buffer the same way.
 - `gc`, `comp` and other tables print decimals without Rust's formatting
   machinery (same digits): `comp` on 8M reads takes 3.1 s instead of 10.7 s.
+- `sample` and `dedup` run in parallel: FASTQ in chunks, plain FASTA a
+  memory-mapped chunk per worker. The output is unchanged (the same records
+  for the same `--seed`). On 1.18M E. coli reads (8 threads), `dedup -b`
+  takes 0.36 s instead of 1.08 s and `sample -n 1000` 0.08 s instead of
+  0.22 s; `dedup` on Swiss-Prot 0.24 s instead of 0.45 s.
+- `dedup -n` tells IDs apart by a 128-bit hash, as sequences already were:
+  16 bytes per distinct record instead of the ID itself, and 3.5x faster.
+- FASTQ errors are worded the same and give the same offset (the record's)
+  whichever reader finds them; a FASTQ that ends inside its sequence line
+  is reported as truncated, not as "only 4-line FASTQ is supported".
+- `stats` on protein FASTA (its first 64 kb of sequence mostly letters
+  other than A, C, G, T, N) reports no gaps: an N there is asparagine, not
+  a gap, so contigs are the records. Swiss-Prot took 0.64 s; now 0.10 s.
+- FASTA scans (`num`, `len`, `gc`, `stats`, ...) of many short records
+  allocate nothing per record: `num` on Swiss-Prot takes 0.11 s instead of
+  0.16 s.
+- FASTQ record commands on a BGZF file inflate and parse each block in the
+  same worker: `seq -a` on 8M BGZF reads takes 0.59 s instead of 1.08 s.
+  With `-j 1`, scans of BGZF inflate on a helper thread: `stats -j 1` 3.4 s
+  instead of 6.2 s.
 
 ## 0.4.0 (2026-11-28)
 

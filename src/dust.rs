@@ -1,7 +1,9 @@
-//! Low-complexity intervals by symmetric DUST (Morgulis et al. 2006, J.
-//! Comput. Biol. 13:1028), as Heng Li's sdust finds them: a port of
-//! minimap2's sdust.c (MIT licence; Copyright (c) 2018- Dana-Farber Cancer
-//! Institute, 2017-2018 Broad Institute, Inc.).
+//! Low-complexity intervals by symmetric DUST, as sdust finds them.
+//!
+//! Symmetric DUST is Morgulis et al. 2006 (J. Comput. Biol. 13:1028); this
+//! is a port of Heng Li's sdust from minimap2's sdust.c (MIT licence;
+//! Copyright (c) 2018- Dana-Farber Cancer Institute, 2017-2018 Broad
+//! Institute, Inc.), with sdust's defaults: window 64, threshold 20.
 //!
 //! One change: a base other than A/C/G/T (either case) ends the stretch
 //! being scanned, window and all. sdust carries the window's words across
@@ -38,7 +40,18 @@ struct Perf {
     l: i64,
 }
 
-/// sdust state, reusable across sequences.
+/// sdust state, reusable across sequences (and cheap to make, one per
+/// thread).
+///
+/// ```
+/// use mmft::Dust;
+///
+/// let mut seq = b"ACGTTGCAAGCTAGCTAGGATCGATCGTAGCTAGCT".to_vec();
+/// seq.extend_from_slice(&[b'A'; 60]); // a poly-A tail
+/// let mut low = Vec::new();
+/// Dust::new(64, 20).run(&seq, &mut low);
+/// assert_eq!(low, [(36, 96)]); // [start, end), 0-based
+/// ```
 pub struct Dust {
     /// score threshold
     t: i64,
