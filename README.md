@@ -118,6 +118,7 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `extract` (`subseq`) | regions: `NAME`, `NAME:START-END`, `-R` region file, `-b` BED (strand-aware), `-r START-END` from every record, `--rc` (`--mark-strand rc\|no\|sign` sets the header mark); `-f N` flanks, `-e N` the first and last N bases of each sequence, `-c` circular (regions across the origin); FASTQ keeps qualities |
 | `faidx` (`index`) | write a samtools-compatible `.fai` (+ `.gzi` for BGZF); with regions, extract them |
 | `contigs` (`cutn`) | split sequences into contigs at runs of `-g N` Ns (default 1), named `ID:START-END`; `-m` minimum length, `--bed` coordinates only (seqtk `cutN` with exact N runs) |
+| `agp` | AGP 2.1 of a scaffolded FASTA: components between runs of at least `-g 10` Ns, named `ID:START-END` (`--contigs FILE` writes them too); `-u` makes 100-N runs U gaps, `-e` sets the linkage evidence; `-b X.agp` builds the scaffolds from an AGP and its components; `-c X.agp` checks an AGP against its FASTA (and components), listing problems by line |
 | `windows` (`sliding`) | windows of `-W N` bases every `-s N` (overlapping or not) as sequences, or `--bed`; `-F` full-size only, `-c` circular (across the origin); FASTQ keeps qualities |
 | `mask` | mask BED regions (`-b`), or the soft-masked bases (`--lower`): lowercase, or `--hard` N (`--char C`); `-v` masks the rest; keeps the line layout; FASTQ keeps qualities |
 | `grep` | records by ID (`-p a,b`, `-f ids.txt`) and/or header regex (`-r`); `-v`, `-c` |
@@ -188,6 +189,14 @@ Options shared by every command:
   on across gaps and can mask up to 64 bases of ordinary sequence after one,
   and dustmasker counts ambiguity codes as bases (so it masks most N runs).
   On fMasArm1, everything else dustmasker masks is the same.
+- **AGP:** `agp` writes AGP 2.1. A gap is a run of at least 10 Ns by default,
+  as with NCBI's `table2asn -gaps-min 10` and the gap counts of NCBI's
+  Assembly resource; gap lines say `scaffold yes paired-ends`, NCBI's most
+  common case (`-e proximity_ligation` for Hi-C). U gaps (unknown size) are
+  100 long, as AGP 2.1 requires. `-c` also reports breaches of the spec that
+  don't change the sequence, such as the ToL curation pipeline's 200-long U
+  gaps and extra columns, or SALSA's trailing tabs and `yes` gaps with `na`
+  evidence; `-b` builds such AGPs anyway.
 - `grep -p/-f` stops reading a file once every requested ID has been found,
   because IDs are assumed unique.
 
