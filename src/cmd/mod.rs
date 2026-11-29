@@ -3,6 +3,7 @@
 pub mod agp;
 pub mod extract;
 pub mod features;
+pub mod gff;
 pub mod mask;
 pub mod motif;
 pub mod pieces;

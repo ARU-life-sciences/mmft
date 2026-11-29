@@ -141,7 +141,7 @@ Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
 | `min` | rotate circular sequences to the minimal rotation over both strands |
 | `rotate` | rotate circular sequences to start at a position (`-p`), the first match of a motif (`-m`, `-b` either strand), or per-sequence starts (`-f ID POS [STRAND]`); `-t` reports the moves |
 | **Annotation** | |
-| `features` (`feat`) | GenBank/EMBL feature sequences by type (`-t CDS,tRNA`) and gene (`-g rbcL`): joins, complements and origin-spanning locations; proteins from `/translation` (`-p`) or translated (`--translate`, honours `/codon_start` and `/transl_table`); `-l` lists features as a table |
+| `features` (`feat`) | GenBank/EMBL feature sequences by type (`-t CDS,tRNA`) and gene (`-g rbcL`): joins, complements and origin-spanning locations; proteins from `/translation` (`-p`) or translated (`--translate`, honours `/codon_start` and `/transl_table`); `-l` lists features as a table. GFF3 or GTF with a genome (`-G genome.fa.gz`): spliced CDS per transcript (as `gffread -x`), proteins (`-p`, `gffread -y`), transcripts from their exons (`-t exon`, `gffread -w`), genes and other features as their span |
 
 Options shared by every command:
 
@@ -177,6 +177,16 @@ Options shared by every command:
 - **GenBank/EMBL** records become `>ACCESSION.VERSION DEFINITION` with the
   sequence uppercased (as Biopython and NCBI write them). They can't be
   indexed; `mmft seq -o x.fa` converts once.
+- **GFF3/GTF** (`features -G`): CDS lines are joined per parent transcript
+  along its strand and the first piece's phase is dropped, so a CDS starts on
+  a codon; transcripts are joined from their exons (or their CDS), with
+  `CDS=START-END` in the description; records are named by transcript ID, as
+  gffread names them. On the Ensembl and NCBI Arabidopsis annotations the
+  CDS, proteins and transcripts are gffread's, except where gffread fails
+  (trans-spliced organelle genes; it also treats UTRs with IDs as
+  transcripts). Pieces on both strands (trans-splicing) are joined in file
+  order, and pieces of a sequence with `Is_circular=true` may run across the
+  origin. A line whose start is after its end is left out with a warning.
 - **Circular coordinates:** with `extract -c`, a region may cross the origin as
   `START-END` with START after END (`ctg:150000-200`) or with END past the
   length (`ctg:154000-154600`, the GFF convention); headers use the first
@@ -238,6 +248,7 @@ mmft extract -c mito.fa ctg1:367000-2000      # across the origin of a circular 
 mmft rotate -m ATGACCATG -b -t mito.fa 2> moved.tsv   # start at a gene, either strand
 mmft features -p -g clpP refs/*.gb > clpP.faa # one gene's proteins from GenBank files
 mmft features -t all -l NC_000932.1.gb        # every feature as a table
+mmft features -G asm.fa.gz -p ann.gff3        # proteins of every transcript (gffread -y)
 mmft seq ref.gb > ref.fa                      # GenBank to FASTA
 ```
 
