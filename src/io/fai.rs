@@ -199,6 +199,35 @@ impl Indexed {
         let Some(fai) = load_if_fresh(fasta)? else {
             return Ok(None);
         };
+        Self::with_fai(fasta, comp, fai)
+    }
+
+    /// [`Indexed::open`], or, without a usable `.fai`, with an index built
+    /// in memory the way `mmft faidx` builds one (a fraction of a second
+    /// for a 600 Mb genome), so random access needs no index file and
+    /// leaves none behind. None for plain gzip and GenBank/EMBL, and for a
+    /// file samtools couldn't index either (lines of uneven length,
+    /// repeated names), which must be read through instead.
+    pub fn open_or_build(fasta: &Path, threads: usize) -> Result<Option<Indexed>> {
+        if let Some(ix) = Self::open(fasta)? {
+            return Ok(Some(ix));
+        }
+        let comp = input::file_compression(fasta)?;
+        if comp == Compression::Gzip {
+            return Ok(None);
+        }
+        let Ok(entries) = build(fasta, threads) else {
+            return Ok(None);
+        };
+        let by_name = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.name.clone(), i))
+            .collect();
+        Self::with_fai(fasta, comp, Fai { entries, by_name })
+    }
+
+    fn with_fai(fasta: &Path, comp: Compression, fai: Fai) -> Result<Option<Indexed>> {
         let kind = match comp {
             Compression::Plain => {
                 let f = File::open(fasta)?;

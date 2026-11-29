@@ -708,13 +708,15 @@ enum Source {
 }
 
 impl Source {
-    /// Opens the components in `files` (stdin if none), keeping only
-    /// `needed` in memory when there is no usable index. Also returns the
-    /// line width of the first multi-line component used (0 if none).
+    /// Opens the components in `files` (stdin if none): one plain or BGZF
+    /// file through its index (its `.fai`, or one built in memory if that
+    /// is missing or stale), anything else by keeping only `needed` in
+    /// memory. Also returns the line width of the first multi-line
+    /// component used (0 if none).
     fn open(ctx: &Ctx, files: &[PathBuf], needed: &[&str]) -> Result<(Source, usize)> {
         if let [path] = files {
             if !ctx.no_index && path.as_os_str() != "-" {
-                if let Some(ix) = Indexed::open(path)? {
+                if let Some(ix) = Indexed::open_or_build(path, ctx.threads)? {
                     let width = needed
                         .iter()
                         .filter_map(|id| ix.entry(id.as_bytes()))
