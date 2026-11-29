@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 (2026-11-29)
 
 - `locate -c` names the file in a first column when given several files,
   as `len` and `gc` do, so equal IDs in different files can be told apart;
