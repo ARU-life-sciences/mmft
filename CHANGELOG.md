@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-11-29)
 
 - The crate's front page on docs.rs asked for `mmft = { version = "0.5" }`
   in 0.6.0; it says 0.6 now, and a test checks the README and the crate
