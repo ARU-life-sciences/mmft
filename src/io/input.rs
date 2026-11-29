@@ -185,6 +185,55 @@ fn zstd_stream(_: Box<dyn Read + Send>) -> Result<Box<dyn Read + Send>> {
     unreachable!("detect rejects zstd without the feature")
 }
 
+/// Plain gzip from a stream: its members one after another, as flate2's
+/// `MultiGzDecoder` reads them, except that bytes after the last member
+/// that aren't another member end the input with a warning, as gzip does
+/// (files are decoded by [`super::gzip`], which does the same).
+struct GzStream {
+    dec: Option<flate2::bufread::GzDecoder<io::BufReader<Box<dyn Read + Send>>>>,
+}
+
+impl Read for GzStream {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use std::io::BufRead;
+        loop {
+            let Some(dec) = self.dec.as_mut() else {
+                return Ok(0);
+            };
+            let n = dec.read(out)?;
+            if n > 0 || out.is_empty() {
+                return Ok(n);
+            }
+            // that member is done (its CRC checked): another, or the end
+            let mut r = self.dec.take().expect("just used").into_inner();
+            let buf = r.fill_buf()?;
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if buf[0] == 0x1f && (buf.len() == 1 || buf[1] == 0x8b) {
+                self.dec = Some(flate2::bufread::GzDecoder::new(r));
+                continue;
+            }
+            let (mut n, mut zero) = (0u64, true);
+            loop {
+                let b = r.fill_buf()?;
+                if b.is_empty() {
+                    break;
+                }
+                zero &= b.iter().all(|&x| x == 0);
+                n += b.len() as u64;
+                let l = b.len();
+                r.consume(l);
+            }
+            // zero padding is allowed, as for files
+            if !zero {
+                super::inflate::warn_trailing(n);
+            }
+            return Ok(0);
+        }
+    }
+}
+
 /// Compression of a file on disk, from its first bytes.
 pub fn file_compression(path: &Path) -> Result<Compression> {
     let mut f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -234,8 +283,11 @@ pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>
         Compression::Plain => chained,
         Compression::Bgzf => Box::new(bgzf::ParReader::new(chained, threads)),
         Compression::Gzip => {
-            let gz =
-                flate2::read::MultiGzDecoder::new(io::BufReader::with_capacity(1 << 20, chained));
+            let gz = GzStream {
+                dec: Some(flate2::bufread::GzDecoder::new(
+                    io::BufReader::with_capacity(1 << 20, chained),
+                )),
+            };
             Box::new(ThreadedReader::new(gz, 1 << 21))
         }
         Compression::Zstd => zstd_stream(chained)?,

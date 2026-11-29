@@ -327,8 +327,18 @@ impl Window {
         let mut header = bit == 0;
         let end = loop {
             if header {
-                if !inf.member_header()? {
-                    break None;
+                // this decoder's position is known, so bytes that aren't a
+                // member really are the end (gzip warns and stops there)
+                match inf.member_header() {
+                    Ok(true) => {}
+                    Ok(false) => break None,
+                    Err(e) => match e.downcast_ref::<super::inflate::Trailing>() {
+                        Some(t) => {
+                            super::inflate::warn_trailing(t.0 as u64);
+                            break None;
+                        }
+                        None => return Err(e),
+                    },
                 }
                 header = false;
                 floor = out.len();

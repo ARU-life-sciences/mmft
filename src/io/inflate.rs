@@ -272,6 +272,32 @@ fn truncated() -> anyhow::Error {
     anyhow::anyhow!("gzip input is truncated (unexpected end of compressed data)")
 }
 
+/// What [`Inflater::member_header`] gives when the bytes after a member
+/// (this many) aren't another member. gzip ignores such bytes with a
+/// warning; only a decoder whose position is known (not a guess) may
+/// conclude the input has ended.
+#[derive(Debug)]
+pub(crate) struct Trailing(pub(crate) usize);
+
+impl std::fmt::Display for Trailing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} bytes after the last gzip member are not gzip data",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Trailing {}
+
+/// The warning for [`Trailing`] bytes, as gzip gives it.
+pub(crate) fn warn_trailing(n: u64) {
+    eprintln!(
+        "mmft: warning: ignored {n} bytes after the last gzip member (not gzip data), as gzip does"
+    );
+}
+
 /// Decodes from any bit where a deflate block starts; see the module docs.
 pub(crate) struct Inflater<'a> {
     bits: Bits<'a>,
@@ -313,8 +339,15 @@ impl<'a> Inflater<'a> {
             return Ok(false);
         }
         let h = &d[b..];
-        if h.len() < 10 || h[0] != 0x1f || h[1] != 0x8b {
-            bail!("invalid gzip header (data after the last gzip member?)");
+        if h.len() < 2 || h[0] != 0x1f || h[1] != 0x8b {
+            if b > 0 {
+                // after a member: not another one (the caller decides)
+                return Err(anyhow::Error::new(Trailing(h.len())));
+            }
+            bail!("invalid gzip header");
+        }
+        if h.len() < 10 {
+            return Err(truncated());
         }
         if h[2] != 8 {
             bail!("unknown gzip compression method {}", h[2]);
@@ -829,10 +862,16 @@ pub(crate) mod tests {
             c[at] ^= 1 << (s >> 61);
             let _ = gunzip(&c);
         }
-        // trailing garbage is refused
+        // bytes after the last member that aren't one: Trailing, for the
+        // caller to take as the end (never at the start of the input)
         let mut g = z.clone();
         g.extend_from_slice(b"garbage");
-        assert!(gunzip(&g).is_err());
+        let e = gunzip(&g).unwrap_err();
+        assert_eq!(e.downcast_ref::<Trailing>().map(|t| t.0), Some(7));
+        assert!(gunzip(b"garbage, not gzip")
+            .unwrap_err()
+            .downcast_ref::<Trailing>()
+            .is_none());
     }
 
     #[test]

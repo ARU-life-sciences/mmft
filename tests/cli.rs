@@ -1240,10 +1240,26 @@ fn plain_gzip_on_threads() {
     let pad = d.join("pad.fa.gz");
     fs::write(&pad, [&gz[..], &[0u8; 1000]].concat()).unwrap();
     assert!(ok(&["seq", "-j", "4", p(&pad)]) == plain);
-    // other bytes after it are not; nor a wrong CRC
+    // other bytes after it are ignored with a warning, as gzip does (a
+    // list of file names appended to a cat of members, say), from a file
+    // on any number of threads and from stdin
+    let tail = [&gz[..], b"a.fa.gz\nb.fa.gz\n"].concat();
     let junk = d.join("junk.fa.gz");
-    fs::write(&junk, [&gz[..], b"junk"].concat()).unwrap();
-    assert!(!run(&["seq", "-j", "4", p(&junk)]).2);
+    fs::write(&junk, &tail).unwrap();
+    for j in ["1", "4"] {
+        let (out, err, success) = run(&["seq", "-j", j, p(&junk)]);
+        assert!(success && out == plain, "-j {j}");
+        assert!(err.contains("ignored 16 bytes after the last gzip member"), "-j {j}: {err}");
+    }
+    let (out, err, success) = run_stdin(&["seq"], Some(&tail));
+    assert!(success && out == plain && err.contains("ignored 16 bytes"), "{err}");
+    // but something that starts like a member must be one; nor a wrong CRC
+    let half = d.join("half.fa.gz");
+    fs::write(&half, [&gz[..], &[0x1f, 0x8b, 0, 0]].concat()).unwrap();
+    for j in ["1", "4"] {
+        assert!(!run(&["seq", "-j", j, p(&half)]).2, "-j {j}");
+    }
+    assert!(!run_stdin(&["seq"], Some(&[&gz[..], &[0x1f, 0x8b, 0, 0]].concat())).2);
     let mut bad = gz.clone();
     let at = bad.len() - 8;
     bad[at] ^= 1;
