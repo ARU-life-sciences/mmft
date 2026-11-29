@@ -1,6 +1,7 @@
 //! Commands that hold or regroup records: sample, sort, dedup, merge, split.
 
 use super::pieces::{self, Pool};
+use super::reads;
 use super::{write_record, Ctx, Files, Width, Wrap};
 use crate::io::fasta::{id_of, Format, Reader, Record};
 use crate::io::input::Inputs;
@@ -20,7 +21,13 @@ use std::path::{Path, PathBuf};
 #[command(
     after_help = "Sampling is reproducible: the same --seed gives the same records. \
 Records come out in input order. -n keeps N records in memory; -p streams; -s reads the \
-file twice (so it needs a file, not stdin)."
+file twice (so it needs a file, not stdin). With --pairs (interleaved mates), pairs are \
+sampled: -n counts pairs, and -s counts both mates' bases.
+
+Examples:
+  mmft sample -n 1000 reads.fq.gz
+  mmft sample -p 0.1 --seed 7 asm.fa
+  mmft sample --pairs -s 50Mb pairs.fq.gz        pairs totalling 50 Mb"
 )]
 pub struct SampleArgs {
     #[command(flatten)]
@@ -37,6 +44,9 @@ pub struct SampleArgs {
     /// Random seed
     #[arg(long, value_name = "N", default_value_t = 11)]
     pub seed: u64,
+    /// Interleaved pairs: sample pairs, both mates together
+    #[arg(long)]
+    pub pairs: bool,
     #[command(flatten)]
     pub wrap: Wrap,
 }
@@ -302,7 +312,151 @@ impl Hasher for Fold {
 /// A set of 128-bit digests.
 type Digests = HashSet<u128, BuildHasherDefault<Fold>>;
 
+/// `sample --pairs`: as `sample`, a pair at a time.
+fn sample_pairs(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
+    let mut out = ctx.out()?;
+    let mut w = Width::new(&a.wrap, 80);
+    let mut rng = Rng::new(a.seed);
+    // every mate as it is written
+    let text = |_: &mut (), t: &mut Vec<u8>, m: &reads::Mate| {
+        m.write_into(t);
+        true
+    };
+    if let Some(p) = a.proportion {
+        if !(0.0..=1.0).contains(&p) {
+            bail!("--proportion must be between 0 and 1");
+        }
+        ctx.each_input(&a.input.files, |_, _, r| {
+            reads::pairs(
+                ctx,
+                r,
+                &mut w,
+                || (),
+                text,
+                |x| {
+                    if rng.unit() < p {
+                        out.put(x.text[0])?;
+                        out.put(x.text[1])?;
+                    }
+                    Ok(true)
+                },
+            )
+        })?;
+        return Ok(out.finish()?);
+    }
+    if let Some(n) = a.number {
+        if n == 0 {
+            bail!("sample number must be greater than zero");
+        }
+        ctx.each_input(&a.input.files, |lab, _, r| {
+            // reservoir sampling of pairs, as for records
+            let mut kept: Vec<(u64, Vec<u8>)> = Vec::new();
+            let mut i = 0u64;
+            reads::pairs(
+                ctx,
+                r,
+                &mut w,
+                || (),
+                text,
+                |x| {
+                    let slot = if i < n {
+                        kept.push((i, Vec::new()));
+                        kept.last_mut()
+                    } else {
+                        let j = rng.below(i + 1);
+                        (j < n).then(|| &mut kept[j as usize])
+                    };
+                    if let Some(s) = slot {
+                        s.0 = i;
+                        s.1.clear();
+                        s.1.extend_from_slice(x.text[0]);
+                        s.1.extend_from_slice(x.text[1]);
+                    }
+                    i += 1;
+                    Ok(true)
+                },
+            )?;
+            if i < n {
+                eprintln!("mmft sample: {lab} has only {i} pairs; all kept");
+            }
+            kept.sort_unstable_by_key(|x| x.0);
+            for (_, t) in &kept {
+                out.put(t)?;
+            }
+            Ok(())
+        })?;
+        return Ok(out.finish()?);
+    }
+    let target = parse_size(a.size.as_deref().unwrap())?;
+    let inputs = Inputs::new(&a.input.files)?;
+    for (lab, path) in inputs.list() {
+        let Some(path) = path else {
+            bail!("sample -s reads its input twice, so it needs a file, not stdin");
+        };
+        // the pairs' sizes, then the same draws as for records
+        let mut lens = Vec::new();
+        let mut r = ctx.reader(Some(&path))?;
+        reads::pairs(
+            ctx,
+            &mut r,
+            &mut w,
+            || (),
+            |_, _, _| true,
+            |x| {
+                lens.push(x.len[0] + x.len[1]);
+                Ok(true)
+            },
+        )?;
+        let keep = pick_size(&lens, target, &mut rng, &lab);
+        let mut r = ctx.reader(Some(&path))?;
+        let mut i = 0;
+        reads::pairs(
+            ctx,
+            &mut r,
+            &mut w,
+            || (),
+            text,
+            |x| {
+                if keep[i] {
+                    out.put(x.text[0])?;
+                    out.put(x.text[1])?;
+                }
+                i += 1;
+                Ok(true)
+            },
+        )?;
+    }
+    Ok(out.finish()?)
+}
+
+/// Which of the records (or pairs) of sizes `lens` `sample -s` keeps: random
+/// ones until they total at least `target`, or all.
+fn pick_size(lens: &[u64], target: u64, rng: &mut Rng, lab: &str) -> Vec<bool> {
+    let total: u64 = lens.iter().sum();
+    let mut keep = vec![false; lens.len()];
+    if total <= target {
+        eprintln!("mmft sample: {lab} has only {total} bases; all kept");
+        keep.iter_mut().for_each(|k| *k = true);
+    } else {
+        let mut idx: Vec<u32> = (0..lens.len() as u32).collect();
+        let mut got = 0u64;
+        for k in 0..idx.len() {
+            let j = k + rng.below((idx.len() - k) as u64) as usize;
+            idx.swap(k, j);
+            keep[idx[k] as usize] = true;
+            got += lens[idx[k] as usize];
+            if got >= target {
+                break;
+            }
+        }
+    }
+    keep
+}
+
 pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
+    if a.pairs {
+        return sample_pairs(ctx, a);
+    }
     let mut out = ctx.out()?;
     let w = Width::new(&a.wrap, 80);
     let mut rng = Rng::new(a.seed);
@@ -429,24 +583,7 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
         while let Some(n) = r.next_len(&mut head)? {
             lens.push(n);
         }
-        let total: u64 = lens.iter().sum();
-        let mut keep = vec![false; lens.len()];
-        if total <= target {
-            eprintln!("mmft sample: {lab} has only {total} bases; all kept");
-            keep.iter_mut().for_each(|k| *k = true);
-        } else {
-            let mut idx: Vec<u32> = (0..lens.len() as u32).collect();
-            let mut got = 0u64;
-            for k in 0..idx.len() {
-                let j = k + rng.below((idx.len() - k) as u64) as usize;
-                idx.swap(k, j);
-                keep[idx[k] as usize] = true;
-                got += lens[idx[k] as usize];
-                if got >= target {
-                    break;
-                }
-            }
-        }
+        let keep = pick_size(&lens, target, &mut rng, &lab);
         let mut r = ctx.reader(Some(&path))?;
         let mut i = 0;
         while let Some(rec) = r.next()? {
