@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- `features` reads GFF3 and GTF (recognised from the content) with the
+  genome from `-G FASTA` (plain, gzip or BGZF; through its `.fai`/`.gzi`
+  when fresh) or a `##FASTA` section: spliced CDS per transcript (the
+  default; as `gffread -x`), proteins (`-p`; `gffread -y`), transcripts
+  from their exons with `CDS=START-END` (`-t exon`; `gffread -w`), and
+  genes or any other type as their span. `-g` matches IDs with or without
+  `gene:`/`rna-` prefixes, Name, gene, gene_id and locus_tag; `-l` lists
+  the records. On Arabidopsis (Ensembl Plants 63 and NCBI RefSeq), the
+  48,321 CDS and proteins and 54,013 transcripts are gffread's, 3x faster
+  (0.8 s instead of 2.9 s); on NCBI's annotation 5x (2.0 s instead of
+  10.2 s), and mmft also cuts the trans-spliced organelle genes (rps12,
+  nad1, nad2, nad5) that gffread gets wrong or stops at.
+
 ## 0.5.1 (2026-11-29)
 
 - `locate -c` names the file in a first column when given several files,
