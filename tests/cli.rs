@@ -844,3 +844,67 @@ fn sample_and_dedup_any_threads() {
     assert!(n(ok(&["dedup", "-b", p(&fa)])) < n(ok(&["dedup", p(&fa)])));
     assert!(n(ok(&["dedup", "-n", p(&fa)])) < 60_000);
 }
+
+#[test]
+fn features_from_gff3() {
+    let d = dir("gff");
+    let genome = d.join("g.fa");
+    // chr1: a CDS split by an intron; chr2: a minus-strand gene
+    let fa = ">chr1 one\nCCATGAAAGTAAGTTT\nTAGTTTGGGTAACC\n>chr2\nTCAGCTCTTACGGCAT\n";
+    fs::write(&genome, fa).unwrap();
+    let ann = "##gff-version 3
+chr1\tt\tgene\t1\t30\t.\t+\t.\tID=g1;Name=NAC1
+chr1\tt\tmRNA\t1\t30\t.\t+\t.\tID=t1;Parent=g1
+chr1\tt\texon\t1\t8\t.\t+\t.\tParent=t1
+chr1\tt\texon\t20\t30\t.\t+\t.\tParent=t1
+chr1\tt\tCDS\t3\t8\t.\t+\t0\tParent=t1
+chr1\tt\tCDS\t20\t28\t.\t+\t0\tParent=t1
+chr2\tt\tgene\t1\t16\t.\t-\t.\tID=g2
+chr2\tt\tmRNA\t1\t16\t.\t-\t.\tID=t2;Parent=g2
+chr2\tt\tCDS\t12\t16\t.\t-\t0\tParent=t2
+chr2\tt\tCDS\t1\t4\t.\t-\t1\tParent=t2
+chrX\tt\tCDS\t1\t3\t.\t+\t0\tID=lost
+";
+    let gff = d.join("a.gff3");
+    fs::write(&gff, ann).unwrap();
+    let (g, a) = (p(&genome), p(&gff));
+    let (cds, err, success) = run(&["features", "-w", "0", "-G", g, a]);
+    assert!(success, "{err}");
+    assert_eq!(
+        cds,
+        ">t1 CDS chr1:3-28(+) gene=g1 name=NAC1\nATGAAATTTGGGTAA\n\
+         >t2 CDS chr2:1-16(-) gene=g2\nATGCCCTGA\n"
+    );
+    assert!(err.contains("skipped 1 feature(s) on chrX: not in the genome"), "{err}");
+    let prot = ok(&["features", "-p", "-G", g, a]);
+    assert!(prot.contains("NAC1\nMKFG\n") && prot.contains("g2\nMP\n"), "{prot}");
+    let tx = ok(&["features", "-t", "exon", "-w", "0", "-G", g, a]);
+    assert!(tx.starts_with(">t1 mRNA chr1:1-30(+) gene=g1 name=NAC1 CDS=3-17\nCCATGAAATTTGGGTAACC\n"), "{tx}");
+    let gene = ok(&["features", "-t", "gene", "-g", "nac1", "-w", "0", "-G", g, a]);
+    assert_eq!(gene, ">g1 gene chr1:1-30(+)\nCCATGAAAGTAAGTTTTAGTTTGGGTAACC\n");
+    let list = ok(&["features", "-l", a]);
+    assert!(list.contains("t1\tNAC1\tCDS\t3\t28\t+\t15\tchr1:join(3..8,20..28)\t\n"), "{list}");
+    assert!(list.contains("t2\tg2\tCDS\t1\t16\t-\t9\tchr2:complement(join(1..4,12..16))\t\n"), "{list}");
+    // the genome through its .fai, as BGZF with .gzi, or in a ##FASTA section
+    ok(&["faidx", g]);
+    assert_eq!(ok(&["features", "-w", "0", "-G", g, a]), cds);
+    let bgz = d.join("g.fa.gz");
+    ok(&["seq", "-o", p(&bgz), g]);
+    ok(&["faidx", p(&bgz)]);
+    assert_eq!(ok(&["features", "-w", "0", "-G", p(&bgz), a]), cds);
+    let inline = d.join("b.gff3");
+    fs::write(&inline, format!("{ann}##FASTA\n{fa}")).unwrap();
+    assert_eq!(ok(&["features", "-w", "0", p(&inline)]), cds);
+    // no genome: a clear error
+    let (_, err, success) = run(&["features", a]);
+    assert!(!success && err.contains("-G"), "{err}");
+    // GTF names transcripts by transcript_id
+    let gtf = d.join("a.gtf");
+    fs::write(
+        &gtf,
+        "chr1\tt\tCDS\t3\t8\t.\t+\t0\tgene_id \"g1\"; transcript_id \"t1\";\n\
+         chr1\tt\tCDS\t20\t28\t.\t+\t0\tgene_id \"g1\"; transcript_id \"t1\";\n",
+    )
+    .unwrap();
+    assert!(ok(&["features", "-w", "0", "-G", g, p(&gtf)]).ends_with("\nATGAAATTTGGGTAA\n"));
+}

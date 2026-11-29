@@ -1,5 +1,7 @@
-//! features: sequences (or proteins) of GenBank/EMBL features.
+//! features: sequences (or proteins) of GenBank/EMBL features, or of GFF3
+//! features cut from a genome.
 
+use super::gff;
 use super::Wrap;
 use super::{Ctx, Files};
 use crate::io::flat::{self, Feature};
@@ -9,7 +11,8 @@ use crate::translate::Code;
 use anyhow::Result;
 use clap::Args;
 use std::collections::HashMap;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor, Read};
+use std::path::PathBuf;
 
 #[derive(Args, Debug)]
 #[command(
@@ -24,11 +27,30 @@ features past the end of the sequence, are skipped with a warning.
 /codon_start and /transl_table); --translate always translates the sequence, so the two can \
 be compared (RNA editing, frameshifts). The first codon is translated as it reads (GTG = V).
 
+GFF3 (or GTF) input, recognised from its content, takes the sequences from the genome given \
+with -G (plain, gzip or BGZF; with a fresh .fai/.gzi only the bases needed are read), or \
+from the file's ##FASTA section. As gffread does: -t CDS (the default) joins each \
+transcript's CDS lines along its strand, dropping the first piece's phase so the CDS starts \
+on a codon (gffread -x); -p or --translate translate it (gffread -y; -T or a transl_table \
+attribute sets the code, a final stop is dropped); -t exon gives every transcript spliced \
+from its exons, or its CDS if it has no exons, with CDS=START-END in the description \
+(gffread -w); a transcript type (-t mRNA, tRNA, ...) gives those transcripts the same way; \
+genes and other types are their own span. Records are named by the transcript (or feature) \
+ID; the description has the type, SEQ:START-END(STRAND), the gene ID and name, and a \
+product or description. -g matches IDs (with or without prefixes such as gene: or rna-), \
+Name, gene, gene_id or locus_tag of the record or its gene. Pieces on the minus strand are \
+reverse-complemented; pieces on both strands (trans-splicing) are joined in file order. A \
+piece may run past the end of a sequence marked Is_circular=true (across the origin).
+
 Examples:
   mmft features -g rbcL,matK *.gb                 CDS sequences of two genes
   mmft features -p -g clpP refs/*.gb > clpP.faa  their proteins
   mmft features -t tRNA,rRNA -l NC_000932.gb     list tRNA and rRNA features as a table
-  mmft features -t all -l ref.gb.gz | cut -f3 | sort | uniq -c"
+  mmft features -t all -l ref.gb.gz | cut -f3 | sort | uniq -c
+  mmft features -G genome.fa.gz ann.gff3 > cds.fa          spliced CDS (gffread -x)
+  mmft features -G genome.fa.gz -p ann.gff3 > prot.faa     proteins (gffread -y)
+  mmft features -G genome.fa.gz -t exon ann.gff3 > tx.fa   transcripts (gffread -w)
+  mmft features -G genome.fa -t gene -g AT1G01010 ann.gff3  one gene's span"
 )]
 pub struct FeaturesArgs {
     #[command(flatten)]
@@ -58,6 +80,9 @@ pub struct FeaturesArgs {
     /// location, product) instead of writing sequences
     #[arg(short = 'l', long)]
     pub list: bool,
+    /// Genome FASTA for GFF3/GTF input (plain, gzip or BGZF)
+    #[arg(short = 'G', long, value_name = "FASTA")]
+    pub genome: Option<PathBuf>,
     #[command(flatten)]
     pub wrap: Wrap,
 }
@@ -93,8 +118,29 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
     let (mut skipped, mut written) = (0u64, 0u64);
     let mut dna = Vec::new();
     let mut prot = Vec::new();
+    let opts = gff::Opts {
+        all,
+        types: &types,
+        genes: &genes,
+        protein: a.protein || a.translate,
+        table: a.table,
+        list: a.list,
+        width,
+        genome: a.genome.as_deref(),
+    };
     ctx.each_path(&a.input.files, |label, path| {
-        let (src, _) = input::open(path, ctx.threads)?;
+        let (mut src, _) = input::open(path, ctx.threads)?;
+        // enough of the start to tell GFF3/GTF from GenBank/EMBL
+        let mut head = Vec::new();
+        src.by_ref().take(1 << 16).read_to_end(&mut head)?;
+        let is_gff = gff::sniff(&head);
+        let src = Cursor::new(head).chain(src);
+        if is_gff {
+            let (w, s) = gff::run(ctx, &opts, label, src, &mut out, &mut codes)?;
+            written += w;
+            skipped += s;
+            return Ok(());
+        }
         flat::entries(BufReader::with_capacity(1 << 20, src), |e| {
             let acc = String::from_utf8_lossy(&e.id).into_owned();
             let mut seen: HashMap<String, usize> = HashMap::new();
