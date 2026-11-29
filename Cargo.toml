@@ -23,11 +23,14 @@ memchr = "2.7"
 memmap2 = "0.9"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"], optional = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"], optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
 
 [features]
-default = ["cli"]
+default = ["cli", "zstd"]
 # the mmft command (the library alone needs none of these)
 cli = ["dep:clap", "dep:regex", "dep:xxhash-rust"]
+# reading zstd input (libzstd, built from C like libdeflate)
+zstd = ["dep:zstd"]
 
 [[bin]]
 name = "mmft"

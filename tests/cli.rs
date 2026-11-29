@@ -1177,3 +1177,80 @@ chrX\tt\tCDS\t1\t3\t.\t+\t0\tID=lost
     .unwrap();
     assert!(ok(&["features", "-w", "0", "-G", g, p(&gtf)]).ends_with("\nATGAAATTTGGGTAA\n"));
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_input() {
+    let (d, f) = fixture("zstd");
+    let z = d.join("t.fa.zst");
+    // two frames, as `cat a.zst b.zst` gives
+    let mut data = zstd::stream::encode_all(&FA.as_bytes()[..40], 3).unwrap();
+    data.extend(zstd::stream::encode_all(&FA.as_bytes()[40..], 19).unwrap());
+    fs::write(&z, &data).unwrap();
+    for cmd in [&["seq"][..], &["len"], &["stats"], &["grep", "-p", "s3"]] {
+        let plain = ok(&[cmd, &[p(&f)]].concat());
+        let zst = ok(&[cmd, &[p(&z)]].concat());
+        assert_eq!(
+            plain.replace(p(&f), "F"),
+            zst.replace(p(&z), "F"),
+            "{cmd:?}"
+        );
+    }
+    let (out, _, success) = run_stdin(&["seq"], Some(&data));
+    assert!(success);
+    assert_eq!(out, ok(&["seq", p(&f)]));
+    // can't be indexed
+    let (_, err, success) = run(&["faidx", p(&z)]);
+    assert!(!success && err.contains("zstd"), "{err}");
+}
+
+#[test]
+fn plain_gzip_on_threads() {
+    // big enough to be cut into chunks and decoded on several threads
+    let d = dir("gzip");
+    let mut s = 7u64;
+    let mut fa = Vec::with_capacity(10_000_000);
+    for i in 0..40 {
+        fa.extend(format!(">r{i} desc\n").bytes());
+        for _ in 0..4000 {
+            for _ in 0..60 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                fa.push(b"ACGT"[(s % 4) as usize]);
+            }
+            fa.push(b'\n');
+        }
+    }
+    let f = d.join("r.fa");
+    fs::write(&f, &fa).unwrap();
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+    e.write_all(&fa).unwrap();
+    let gz = e.finish().unwrap();
+    assert!(gz.len() > 2_500_000);
+    let z = d.join("r.fa.gz");
+    fs::write(&z, &gz).unwrap();
+    let plain = ok(&["seq", p(&f)]);
+    let stats = ok(&["stats", p(&f)]).replace(p(&f), "F");
+    for j in ["1", "4"] {
+        assert!(ok(&["seq", "-j", j, p(&z)]) == plain, "-j {j}");
+        assert_eq!(ok(&["stats", "-j", j, p(&z)]).replace(p(&z), "F"), stats);
+    }
+    // zero padding after the last member is fine, as for gzip
+    let pad = d.join("pad.fa.gz");
+    fs::write(&pad, [&gz[..], &[0u8; 1000]].concat()).unwrap();
+    assert!(ok(&["seq", "-j", "4", p(&pad)]) == plain);
+    // other bytes after it are not; nor a wrong CRC
+    let junk = d.join("junk.fa.gz");
+    fs::write(&junk, [&gz[..], b"junk"].concat()).unwrap();
+    assert!(!run(&["seq", "-j", "4", p(&junk)]).2);
+    let mut bad = gz.clone();
+    let at = bad.len() - 8;
+    bad[at] ^= 1;
+    let crc = d.join("crc.fa.gz");
+    fs::write(&crc, &bad).unwrap();
+    for j in ["1", "4"] {
+        let (_, err, success) = run(&["num", "-j", j, p(&crc)]);
+        assert!(!success && err.contains("CRC"), "-j {j}: {err}");
+    }
+}

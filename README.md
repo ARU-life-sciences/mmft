@@ -5,13 +5,13 @@ be (e.g. than `seqkit` and `samtools` for equivalent tasks), having
 been aggressively optimised. In short, `mmft`:
 
 - Reads FASTA, 4-line FASTQ and **GenBank/EMBL** from files or stdin, **plain,
-  gzip or BGZF**, detected from the bytes rather than the file name. Record
+  gzip, BGZF or zstd**, detected from the bytes rather than the file name. Record
   commands write FASTQ back out for FASTQ input; GenBank/EMBL are read as FASTA,
   and `features` pulls out their annotated genes.
 - Knows about **circular sequences** (organelles, plasmids): regions and motif
   hits across the origin, and rotation to a new start.
 - BGZF (what `bgzip` and ToL/INSDC releases use) is **decompressed on several
-  threads** with libdeflate.
+  threads** with libdeflate, and so are plain gzip files (NCBI, ENA/SRA).
 - Uses **`.fai`/`.gzi` indexes** when they exist and are fresh: `len`/`names`/
   `num`/`n50` read only the index, and `extract` seeks straight to the bytes it
   needs, even inside a `.fa.gz`.
@@ -92,8 +92,18 @@ Where the speed comes from:
   matching and line finding are AVX2 kernels.
 - Output bypasses Rust's line-buffered stdout.
 
-Plain (non-BGZF) gzip is decompressed on one thread, at the speed of
-`pigz -dc`: a 600 Mb genome takes about 2 s.
+Plain (non-BGZF) gzip files are decompressed on several threads too, as
+rapidgzip does: each thread guesses where a deflate block starts in its part
+of the file and decodes it without the 32 KiB before it, and the guesses are
+checked in order, so the output is always gzip's (a wrong guess costs time,
+never results). `stats` on the 600 Mb genome as plain gzip (`pigz -6`, 188
+MB) takes 1.5 s on one thread, 0.56 s on 4 and 0.37 s on 8 (1.8 s in 0.5.1,
+`pigz -dc` 2.3 s, rapidgzip `-P 8` 0.30 s just to decompress); on 1.18M E.
+coli reads as served by ENA (`.fastq.gz`, 134 MB), 0.37 s on 8 threads
+instead of 1.5 s. It costs memory: 190 MB for the genome and 300 MB for the
+reads on 8 threads (30 and 70 MB on one). Gzip from stdin is still read on
+one thread. zstd input is read on one thread, at libzstd's speed (1.2 s for
+the genome).
 
 ## Commands
 
@@ -287,7 +297,7 @@ composition), 8 threads where parallel:
 | FASTQ, 1.18M E. coli reads | 0.45 s | 0.42 s | 0.07 s | 0.10 s |
 | FASTQ, 8M reads (2.6 GB) | 1.92 s | 1.79 s | 0.28 s | 0.42 s |
 | the same, BGZF | 6.06 s | 1.97 s | 0.66 s | 0.69 s |
-| E. coli reads, plain gzip | 1.24 s | 0.94 s | 0.93 s | 0.94 s |
+| E. coli reads, plain gzip | 1.24 s | 0.42 s | 0.32 s | 0.36 s |
 | FASTA, 600 Mb genome | 1.15 s | 0.88 s | | 0.03 s |
 | FASTA, Swiss-Prot | 0.36 s | 0.34 s | | 0.04 s |
 
