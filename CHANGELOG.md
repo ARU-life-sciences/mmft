@@ -17,8 +17,9 @@
   FASTA byte for byte.
 - `stats` on FASTQ appends the share of bases at Q20 and Q30 or better and
   the mean quality (`q20_pct`, `q30_pct`, `mean_qual`; NA for FASTA), the
-  same numbers as `seqkit stats -a`. It costs `stats` on 1.55M reads 0.04 s
-  (0.21 s instead of 0.17 s; seqkit takes 2.6 s).
+  same numbers as `seqkit stats -a`. On 2M reads they cost `stats` 0.02 s
+  on 8 threads (0.16 s instead of 0.14 s; seqkit on 1.55M reads takes 2.6
+  s) and 0.34 s on one.
 - `seq -Q Q` keeps reads whose mean quality (the Phred score of their mean
   error probability, as seqkit `seq -Q`) is at least Q.
 - `trim`: low-quality ends (`-q 20`, or `-q 10,20` for both ends) with

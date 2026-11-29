@@ -644,7 +644,6 @@ struct FqPart {
     /// first sequence byte, in the chunk
     seq: usize,
     seg: Seg,
-    qual: Option<Qual>,
 }
 
 /// Summary of a FASTQ chunk: the records from the guessed first record
@@ -656,6 +655,9 @@ struct FqSum {
     end: usize,
     heads: Vec<u8>,
     recs: Vec<FqPart>,
+    /// the records' quality summaries, in step with `recs`, if wanted
+    /// (kept apart so scans that don't want them carry nothing extra)
+    quals: Vec<Qual>,
 }
 
 fn fq_chunk(d: &[u8], ls: bool, want: Want) -> FqSum {
@@ -663,7 +665,7 @@ fn fq_chunk(d: &[u8], ls: bool, want: Want) -> FqSum {
     let Some(k) = fq_guess(d, ls) else {
         return c;
     };
-    let (heads, recs) = (&mut c.heads, &mut c.recs);
+    let (heads, recs, quals) = (&mut c.heads, &mut c.recs, &mut c.quals);
     let (used, _) = fq_parse::<std::convert::Infallible>(&d[k..], false, |h, s, q| {
         let mut seg = Seg::default();
         seg.add(&d[k + s.start..k + s.end], want);
@@ -673,8 +675,10 @@ fn fq_chunk(d: &[u8], ls: bool, want: Want) -> FqSum {
             head: at..heads.len(),
             seq: k + s.start,
             seg,
-            qual: want.qual.then(|| qual_of(&d[k + q.start..k + q.end])),
         });
+        if want.qual {
+            quals.push(qual_of(&d[k + q.start..k + q.end]));
+        }
         Ok(())
     })
     .unwrap_or_else(|e| match e {});
@@ -743,14 +747,14 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Scan for FqMerger<F> {
         self.carry.extend_from_slice(&d[..k]);
         self.drain(false)?;
         if c.guess.is_some() && self.carry.is_empty() {
-            for r in &c.recs {
+            for (i, r) in c.recs.iter().enumerate() {
                 (self.f)(&RecInfo {
                     head: &c.heads[r.head.clone()],
                     len: r.seg.bases,
                     comp: &r.seg.comp,
                     runs: &r.seg.runs,
                     offset: d_off + r.seq as u64,
-                    qual: r.qual,
+                    qual: c.quals.get(i).copied(),
                     lines: &r.seg.lines,
                 })?;
             }

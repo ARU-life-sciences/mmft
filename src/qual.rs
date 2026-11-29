@@ -77,14 +77,42 @@ pub fn mean(q: &[u8]) -> Option<f64> {
     phred(error_sum(q), q.len() as u64)
 }
 
+/// For each quality byte, 1 if it is at least Q20 plus 1 << 32 if at least
+/// Q30: one lookup counts both.
+fn q20_q30() -> &'static [u64; 256] {
+    static T: OnceLock<[u64; 256]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0u64; 256];
+        for (b, f) in t.iter_mut().enumerate() {
+            *f = u64::from(b >= 33 + 20) | u64::from(b >= 33 + 30) << 32;
+        }
+        t
+    })
+}
+
 impl Qual {
-    /// The summary of quality bytes `q`.
+    /// The summary of quality bytes `q`, in one pass (three passes were
+    /// three times slower on short reads); the error sum is added up
+    /// exactly as [`error_sum`] does it.
     pub fn of(q: &[u8]) -> Qual {
+        let (t, f) = (errors(), q20_q30());
+        let (mut s, mut n) = ([0f64; 4], [0u64; 4]);
+        let mut c = q.chunks_exact(4);
+        for x in &mut c {
+            for k in 0..4 {
+                s[k] += t[x[k] as usize];
+                n[k] += f[x[k] as usize];
+            }
+        }
+        for &b in c.remainder() {
+            s[0] += t[b as usize];
+            n[0] += f[b as usize];
+        }
         Qual {
             bases: q.len() as u64,
-            q20: q.iter().filter(|&&b| b >= 33 + 20).count() as u64,
-            q30: q.iter().filter(|&&b| b >= 33 + 30).count() as u64,
-            err: error_sum(q),
+            q20: n.iter().map(|&v| v & 0xffff_ffff).sum(),
+            q30: n.iter().map(|&v| v >> 32).sum(),
+            err: (s[0] + s[1]) + (s[2] + s[3]),
         }
     }
 
@@ -166,6 +194,27 @@ mod tests {
         assert!((s.err - w.err).abs() < 1e-12);
         // '5' is 20, '?' is 30, '~' is 93
         assert_eq!((w.q20, w.q30), (5, 4));
+    }
+
+    #[test]
+    fn one_pass_matches_three() {
+        // every byte value, in reads of every length up to 70
+        let q: Vec<u8> = (0..20_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect();
+        let mut at = 0;
+        for len in (0..71).cycle() {
+            if at + len > q.len() {
+                break;
+            }
+            let r = &q[at..at + len];
+            at += len;
+            let s = Qual::of(r);
+            assert_eq!(s.bases, r.len() as u64);
+            assert_eq!(s.q20, r.iter().filter(|&&b| b >= 53).count() as u64);
+            assert_eq!(s.q30, r.iter().filter(|&&b| b >= 63).count() as u64);
+            assert_eq!(s.err.to_bits(), error_sum(r).to_bits());
+        }
     }
 
     #[test]
