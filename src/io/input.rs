@@ -1,5 +1,5 @@
-//! Opening inputs: files or stdin, plain, gzip or BGZF (sniffed from the
-//! magic bytes, not the file name).
+//! Opening inputs: files or stdin, plain, gzip, BGZF or zstd (sniffed from
+//! the magic bytes, not the file name).
 
 use super::bgzf;
 use anyhow::{bail, Context, Result};
@@ -11,13 +11,24 @@ use std::thread;
 
 /// How a file is compressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Compression {
     /// not compressed
     Plain,
-    /// gzip (one or more members) that isn't BGZF: read on one thread
+    /// gzip (one or more members) that isn't BGZF
     Gzip,
     /// BGZF (`bgzip`, htslib): read on several threads, and indexable
     Bgzf,
+    /// zstd (one or more frames): read on one thread, in the background.
+    /// Needs the `zstd` feature (on by default) to be read.
+    Zstd,
+}
+
+/// Whether `head` starts a zstd frame, or a skippable frame (which `pzstd`
+/// writes first).
+fn is_zstd(head: &[u8]) -> bool {
+    head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || (head.len() >= 4 && head[0] & 0xf0 == 0x50 && head[1..4] == [0x2a, 0x4d, 0x18])
 }
 
 /// Reads a source on a background thread in large chunks, so decompression
@@ -123,7 +134,8 @@ fn sniff<R: Read>(r: &mut R, n: usize) -> io::Result<Vec<u8>> {
 }
 
 /// Compression from the first bytes of a stream (18 are enough for BGZF).
-/// Other compressed formats (bzip2, xz, zstd) are an error that names them.
+/// Other compressed formats (bzip2, xz) are an error that names them, and
+/// so is zstd without the `zstd` feature.
 ///
 /// ```
 /// use mmft::io::input::{detect, Compression};
@@ -142,8 +154,11 @@ pub fn detect(head: &[u8]) -> Result<Compression> {
             Compression::Gzip
         });
     }
-    if head.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        bail!("zstd input is not supported; decompress with `zstd -dc` and pipe it in");
+    if is_zstd(head) {
+        if cfg!(feature = "zstd") {
+            return Ok(Compression::Zstd);
+        }
+        bail!("zstd input needs mmft built with the `zstd` feature; or decompress with `zstd -dc` and pipe it in");
     }
     if head.starts_with(b"BZh") {
         bail!("bzip2 input is not supported; decompress with `bzip2 -dc` and pipe it in");
@@ -154,6 +169,22 @@ pub fn detect(head: &[u8]) -> Result<Compression> {
     Ok(Compression::Plain)
 }
 
+/// A zstd stream decoded on a background thread: every frame in turn,
+/// skippable ones skipped, and windows up to `zstd --long=31`'s.
+#[cfg(feature = "zstd")]
+fn zstd_stream(src: Box<dyn Read + Send>) -> Result<Box<dyn Read + Send>> {
+    let mut z =
+        zstd::stream::read::Decoder::with_buffer(io::BufReader::with_capacity(1 << 20, src))
+            .context("cannot start zstd decoding")?;
+    z.window_log_max(31)?;
+    Ok(Box::new(ThreadedReader::new(z, 1 << 21)))
+}
+
+#[cfg(not(feature = "zstd"))]
+fn zstd_stream(_: Box<dyn Read + Send>) -> Result<Box<dyn Read + Send>> {
+    unreachable!("detect rejects zstd without the feature")
+}
+
 /// Compression of a file on disk, from its first bytes.
 pub fn file_compression(path: &Path) -> Result<Compression> {
     let mut f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
@@ -162,7 +193,7 @@ pub fn file_compression(path: &Path) -> Result<Compression> {
 
 /// Opens `path` (`None` or `-` = stdin) as a decompressed byte stream,
 /// with the compression found. BGZF is inflated on `threads` threads
-/// ([`super::bgzf::ParReader`]); gzip on one, in the background.
+/// ([`super::bgzf::ParReader`]); gzip and zstd on one, in the background.
 ///
 /// ```no_run
 /// use std::io::Read;
@@ -190,6 +221,7 @@ pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>
                 flate2::read::MultiGzDecoder::new(io::BufReader::with_capacity(1 << 20, chained));
             Box::new(ThreadedReader::new(gz, 1 << 21))
         }
+        Compression::Zstd => zstd_stream(chained)?,
     };
     Ok((r, comp))
 }
@@ -266,5 +298,60 @@ impl Inputs {
                 })
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A file of its own in the temp dir, removed when dropped.
+    pub(crate) struct TempFile(pub PathBuf);
+
+    impl TempFile {
+        pub fn new(tag: &str, data: &[u8]) -> Self {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("mmft-input-{}-{tag}-{n}", std::process::id());
+            let p = std::env::temp_dir().join(name);
+            std::fs::write(&p, data).unwrap();
+            TempFile(p)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn zstd_frames_and_skippable_frames() {
+        let a = b">a\nACGT\n".repeat(5000);
+        let b = b">b\nTTGA\n".repeat(3000);
+        // a skippable frame (as pzstd writes), then two frames
+        let mut z = vec![0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 1, 2, 3];
+        z.extend(zstd::stream::encode_all(&a[..], 3).unwrap());
+        z.extend(zstd::stream::encode_all(&b[..], 19).unwrap());
+        assert_eq!(detect(&z).unwrap(), Compression::Zstd);
+        assert_eq!(detect(&z[11..]).unwrap(), Compression::Zstd);
+        let f = TempFile::new("zst", &z);
+        let (mut r, comp) = open(Some(&f.0), 2).unwrap();
+        assert_eq!(comp, Compression::Zstd);
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert_eq!(got, [a.clone(), b].concat());
+        // records come through the reader too
+        let mut rd = open_reader(Some(&f.0), 2).unwrap();
+        let mut n = 0;
+        while rd.next().unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 8000);
+        // a cut-off frame is an error, not a short read
+        let cut = TempFile::new("zstcut", &z[..z.len() - 5]);
+        let (mut r, _) = open(Some(&cut.0), 1).unwrap();
+        assert!(r.read_to_end(&mut Vec::new()).is_err());
     }
 }

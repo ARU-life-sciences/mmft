@@ -188,12 +188,12 @@ impl Indexed {
 
     /// Opens `fasta` with its index, if a usable one exists: a `.fai` no
     /// older than the file, for plain FASTA or BGZF. None otherwise, and
-    /// for plain gzip or GenBank/EMBL, which can't be indexed. BGZF uses its
+    /// for plain gzip, zstd or GenBank/EMBL, which can't be indexed. BGZF uses its
     /// `.gzi` if fresh, or else lists the blocks itself (fast; nothing is
     /// inflated).
     pub fn open(fasta: &Path) -> Result<Option<Indexed>> {
         let comp = input::file_compression(fasta)?;
-        if comp == Compression::Gzip {
+        if matches!(comp, Compression::Gzip | Compression::Zstd) {
             return Ok(None);
         }
         let Some(fai) = load_if_fresh(fasta)? else {
@@ -233,7 +233,7 @@ impl Indexed {
                 };
                 Kind::Bgzf(Arc::new(gzi))
             }
-            Compression::Gzip => unreachable!(),
+            Compression::Gzip | Compression::Zstd => unreachable!(),
         };
         Ok(Some(Indexed {
             fai,
@@ -376,9 +376,15 @@ impl Lines {
 /// length (other than its last) and a repeated name are errors, and empty
 /// sequences are left out.
 pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
-    if input::file_compression(fasta)? == Compression::Gzip {
+    let comp = input::file_compression(fasta)?;
+    if matches!(comp, Compression::Gzip | Compression::Zstd) {
+        let what = if comp == Compression::Gzip {
+            "plain gzip"
+        } else {
+            "zstd"
+        };
         bail!(
-            "{} is plain gzip, which can't be indexed; recompress with `zcat {0} | mmft seq -o out.fa.gz` (BGZF) first",
+            "{} is {what}, which can't be indexed; recompress with `mmft seq -o out.fa.gz {0}` (BGZF) first",
             fasta.display()
         );
     }

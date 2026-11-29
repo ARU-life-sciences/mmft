@@ -844,3 +844,25 @@ fn sample_and_dedup_any_threads() {
     assert!(n(ok(&["dedup", "-b", p(&fa)])) < n(ok(&["dedup", p(&fa)])));
     assert!(n(ok(&["dedup", "-n", p(&fa)])) < 60_000);
 }
+
+#[cfg(feature = "zstd")]
+#[test]
+fn zstd_input() {
+    let (d, f) = fixture("zstd");
+    let z = d.join("t.fa.zst");
+    // two frames, as `cat a.zst b.zst` gives
+    let mut data = zstd::stream::encode_all(&FA.as_bytes()[..40], 3).unwrap();
+    data.extend(zstd::stream::encode_all(&FA.as_bytes()[40..], 19).unwrap());
+    fs::write(&z, &data).unwrap();
+    for cmd in [&["seq"][..], &["len"], &["stats"], &["grep", "-p", "s3"]] {
+        let plain = ok(&[cmd, &[p(&f)]].concat());
+        let zst = ok(&[cmd, &[p(&z)]].concat());
+        assert_eq!(plain.replace(p(&f), "F"), zst.replace(p(&z), "F"), "{cmd:?}");
+    }
+    let (out, _, success) = run_stdin(&["seq"], Some(&data));
+    assert!(success);
+    assert_eq!(out, ok(&["seq", p(&f)]));
+    // can't be indexed
+    let (_, err, success) = run(&["faidx", p(&z)]);
+    assert!(!success && err.contains("zstd"), "{err}");
+}

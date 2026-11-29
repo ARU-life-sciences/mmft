@@ -5,7 +5,7 @@ be (e.g. than `seqkit` and `samtools` for equivalent tasks), having
 been aggressively optimised. In short, `mmft`:
 
 - Reads FASTA, 4-line FASTQ and **GenBank/EMBL** from files or stdin, **plain,
-  gzip or BGZF**, detected from the bytes rather than the file name. Record
+  gzip, BGZF or zstd**, detected from the bytes rather than the file name. Record
   commands write FASTQ back out for FASTQ input; GenBank/EMBL are read as FASTA,
   and `features` pulls out their annotated genes.
 - Knows about **circular sequences** (organelles, plasmids): regions and motif
