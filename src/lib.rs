@@ -8,7 +8,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! mmft = { version = "0.5", default-features = false }
+//! mmft = { version = "0.6", default-features = false }
 //! ```
 //!
 //! Every reader takes FASTA, 4-line FASTQ or GenBank/EMBL (read as FASTA),
@@ -234,4 +234,40 @@ pub fn open_with_threads(
     threads: usize,
 ) -> anyhow::Result<Reader> {
     io::input::open_reader(Some(path.as_ref()), threads)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The `mmft = { version = "X.Y" ... }` the README and these docs tell
+    /// library users to write must be this release's (0.6.0 went out
+    /// saying 0.5 on docs.rs).
+    #[test]
+    fn docs_name_this_version() {
+        let want = format!(
+            "mmft = {{ version = \"{}.{}\"",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR")
+        );
+        for (name, text) in [
+            ("README.md", include_str!("../README.md")),
+            ("src/lib.rs", include_str!("lib.rs")),
+        ] {
+            let found: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    l.trim_start_matches("//!")
+                        .trim()
+                        .starts_with("mmft = { version = \"")
+                })
+                .collect();
+            assert!(!found.is_empty(), "{name} has no dependency line");
+            for l in found {
+                assert!(
+                    l.contains(&want),
+                    "{name} says `{}`, not `{want}`",
+                    l.trim()
+                );
+            }
+        }
+    }
 }

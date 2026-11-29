@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The crate's front page on docs.rs asked for `mmft = { version = "0.5" }`
+  in 0.6.0; it says 0.6 now, and a test checks the README and the crate
+  docs name the current version.
+
 ## 0.6.0 (2026-11-29)
 
 ### New commands and options
