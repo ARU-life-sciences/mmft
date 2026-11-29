@@ -157,7 +157,7 @@ Options shared by every command:
 - **Line width:** records copied through unchanged keep their original lines.
   Changed or extracted sequences keep the input's line width, or the index's,
   unless `-w` is given.
-- **File column:** per-record tables (`len`, `names`, `gc`, `comp`) gain a
+- **File column:** per-record tables (`len`, `names`, `gc`, `comp`, `locate -c`) gain a
   leading file column when several files are given, or with `-H`. Per-file
   tables always have one. Stdin is labelled `-`.
 - **GC%** is (G+C)/(A+C+G+T), so Ns don't pull it down. seqkit divides by the

@@ -18,7 +18,8 @@ pub enum Strand {
 
 #[derive(Args, Debug)]
 #[command(
-    after_help = "Output is BED6: ID, start, end, pattern, '.', strand. Matching ignores \
+    after_help = "Output is BED6: ID, start, end, pattern, '.', strand. With -c it is ID, \
+pattern, hits, with the file first for several files (or -H). Matching ignores \
 case (soft-masked bases match) and reports overlapping hits. IUPAC codes in a pattern \
 (R, Y, N, ...) match any base they stand for. A palindromic pattern is only reported on '+'.
 
@@ -52,6 +53,9 @@ pub struct LocateArgs {
     /// Print counts per sequence and pattern (ID, pattern, hits) instead of BED
     #[arg(short = 'c', long)]
     pub count: bool,
+    /// With -c, prefix each line with the file name (automatic for several files)
+    #[arg(short = 'H', long, requires = "count")]
+    pub with_filename: bool,
     /// Sequences are circular: also find hits across the origin (their BED end is
     /// past the sequence length)
     #[arg(long)]
@@ -130,7 +134,9 @@ pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
     let keep = longest.saturating_sub(1);
     // (circular) classes of the record's first and last `keep` bases
     let mut ends: (Vec<u8>, Vec<u8>) = Default::default();
-    ctx.each_input(&a.input.files, |_, _, r| {
+    // count tables name the file as other per-record tables do; BED can't
+    let show = a.count && (a.with_filename || a.input.files.len() > 1);
+    ctx.each_input(&a.input.files, |lab, _, r| {
         pieces::run(
             r,
             ctx.threads,
@@ -249,6 +255,10 @@ pub fn locate(ctx: &Ctx, a: &LocateArgs) -> Result<()> {
                 let id = &p.meta.head;
                 for (pi, pat) in pats.iter().enumerate() {
                     if a.count {
+                        if show {
+                            out.put(lab.as_bytes())?;
+                            out.byte(b'\t')?;
+                        }
                         out.put(id)?;
                         out.byte(b'\t')?;
                         out.put(pat.name.as_bytes())?;

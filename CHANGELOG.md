@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- `locate -c` names the file in a first column when given several files,
+  as `len` and `gc` do, so equal IDs in different files can be told apart;
+  `-H` adds it for one file. BED output is unchanged.
+
 ## 0.5.0 (2026-11-29)
 
 ### New commands and options

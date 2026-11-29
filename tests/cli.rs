@@ -249,6 +249,16 @@ fn motifs() {
     assert_eq!(l, "s2\t0\t5\tTTTTG\t.\t+\ns2\t11\t16\tTTTTG\t.\t-\n");
     let c = ok(&["locate", "-c", "-p", "CAAAA", p(&f)]);
     assert!(c.contains("s2\tCAAAA\t2\n")); // + at 11, and TTTTG on -
+    // counts name the file for several files or -H, as len and gc do
+    let (_d2, g) = fixture("motif2");
+    let two = ok(&["locate", "-c", "-p", "CAAAA", p(&f), p(&g)]);
+    assert!(two.contains(&format!("{}\ts2\tCAAAA\t2\n", p(&f))));
+    assert!(two.contains(&format!("{}\ts2\tCAAAA\t2\n", p(&g))));
+    let h = ok(&["locate", "-c", "-H", "-p", "CAAAA", p(&f)]);
+    assert!(h.starts_with(&format!("{}\ts1\tCAAAA\t", p(&f))));
+    // BED keeps its columns; -H needs -c
+    assert!(ok(&["locate", "-p", "TTTTG", p(&f), p(&g)]).starts_with("s2\t0\t5\t"));
+    assert!(!run(&["locate", "-H", "-p", "TTTTG", p(&f)]).2);
     let minus = ok(&["locate", "-p", "TTTTG", "-s", "-", p(&f)]);
     assert_eq!(minus, "s2\t11\t16\tTTTTG\t.\t-\n");
     assert!(ok(&["skew", "-w", "5", p(&f)]).lines().count() > 4);
