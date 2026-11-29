@@ -180,6 +180,7 @@ pub mod dust;
 pub mod io;
 #[doc(hidden)]
 pub mod par;
+pub mod qual;
 pub mod seq;
 pub mod translate;
 pub mod util;

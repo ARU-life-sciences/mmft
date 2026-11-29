@@ -844,3 +844,34 @@ fn sample_and_dedup_any_threads() {
     assert!(n(ok(&["dedup", "-b", p(&fa)])) < n(ok(&["dedup", p(&fa)])));
     assert!(n(ok(&["dedup", "-n", p(&fa)])) < 60_000);
 }
+
+#[test]
+fn fastq_quality_stats() {
+    let d = dir("fqstats");
+    let fq = d.join("q.fq");
+    // seqkit stats -a: Q20 75.00, Q30 25.00, AvgQual 15.19
+    fs::write(
+        &fq,
+        "@a\nACGTACGTAC\n+\n5555555555\n@b\nACGTACGTAC\n+\n?????+++++\n",
+    )
+    .unwrap();
+    let t = ok(&["stats", "-T", p(&fq)]);
+    let row = |k: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}\t")).map(str::to_string))
+            .unwrap()
+    };
+    assert_eq!(
+        (row("q20_pct"), row("q30_pct"), row("mean_qual")),
+        ("75.00".into(), "25.00".into(), "15.19".into())
+    );
+    // the same from a stream, and NA for FASTA
+    let (o, _, _) = run_stdin(&["stats", "-T"], Some(&fs::read(&fq).unwrap()));
+    assert!(o.contains("mean_qual\t15.19\n"));
+    let fa = d.join("a.fa");
+    fs::write(&fa, ">a\nACGT\n").unwrap();
+    let s = ok(&["stats", p(&fa)]);
+    let (head, row) = s.split_once('\n').unwrap();
+    assert!(head.ends_with("\tq20_pct\tq30_pct\tmean_qual"));
+    assert!(row.ends_with("\tNA\tNA\tNA\n"));
+}
