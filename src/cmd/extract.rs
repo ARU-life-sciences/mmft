@@ -810,6 +810,12 @@ pub fn faidx(ctx: &Ctx, a: &FaidxArgs) -> Result<()> {
         fai::write_fai(&mut out, &entries)?;
         return Ok(out.finish()?);
     }
+    // the blocks first: a file that can't have a .gzi gets no .fai either
+    let blocks = if input::file_compression(&a.fasta)? == Compression::Bgzf {
+        Some(crate::io::bgzf::scan_blocks(&a.fasta)?)
+    } else {
+        None
+    };
     let fp = fai::fai_path(&a.fasta);
     let mut w = BufWriter::new(
         File::create(&fp)
@@ -817,9 +823,8 @@ pub fn faidx(ctx: &Ctx, a: &FaidxArgs) -> Result<()> {
     );
     fai::write_fai(&mut w, &entries)?;
     w.flush()?;
-    if input::file_compression(&a.fasta)? == Compression::Bgzf {
+    if let Some(blocks) = blocks {
         let gp = fai::gzi_path(&a.fasta);
-        let blocks = crate::io::bgzf::scan_blocks(&a.fasta)?;
         let mut w = BufWriter::new(
             File::create(&gp).with_context(|| format!("cannot write {}", gp.display()))?,
         );

@@ -105,6 +105,12 @@ reads on 8 threads (30 and 70 MB on one). Gzip from stdin is still read on
 one thread. zstd input is read on one thread, at libzstd's speed (1.2 s for
 the genome).
 
+A gzip file is read as gzip reads it, members one after another, even when
+BGZF and plain gzip are mixed (as `cat a.fa.gz b.fa.gz` gives when only one
+was made with bgzip): BGZF blocks are inflated in parallel and any other
+member in turn. Bytes after the last member that aren't gzip are ignored with
+a warning, as gzip does, and a truncated file is an error that says where.
+
 ## Commands
 
 `mmft <command> -h` gives a command's options and examples.

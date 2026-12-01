@@ -224,7 +224,9 @@ impl Indexed {
             .enumerate()
             .map(|(i, e)| (e.name.clone(), i))
             .collect();
-        Self::with_fai(fasta, comp, Fai { entries, by_name })
+        // a BGZF file with other gzip members in it reads fine but has no
+        // block list: read it instead
+        Ok(Self::with_fai(fasta, comp, Fai { entries, by_name }).unwrap_or(None))
     }
 
     fn with_fai(fasta: &Path, comp: Compression, fai: Fai) -> Result<Option<Indexed>> {

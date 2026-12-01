@@ -85,36 +85,68 @@ struct BlockInfo {
     isize: u32,
 }
 
-/// Reads one BGZF block, appending its deflate payload to `data`. Returns
-/// `Ok(None)` at a clean end of stream, and the block's total compressed size.
-fn read_block<R: Read>(r: &mut R, data: &mut Vec<u8>) -> io::Result<Option<(BlockInfo, u64)>> {
-    let mut hdr = [0u8; 12];
+/// What comes next in a BGZF stream.
+enum Next {
+    /// a BGZF block, its deflate payload appended to `data`; and its total
+    /// compressed size
+    Block(BlockInfo, u64),
+    /// a gzip member that isn't a BGZF block (no `BC` field to say how long
+    /// it is): the bytes of it read
+    Member(Vec<u8>),
+    /// bytes that aren't gzip: those read of them
+    NotGzip(Vec<u8>),
+    End,
+}
+
+fn truncated(at: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("BGZF input is truncated: the block at byte {at} is cut off"),
+    )
+}
+
+/// Fills `buf` as far as `r` goes; returns how much was read.
+fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut got = 0;
-    while got < 12 {
-        match r.read(&mut hdr[got..]) {
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
+    Ok(got)
+}
+
+/// Reads what comes next in a BGZF stream, at compressed offset `at` (for
+/// messages): a block (its payload appended to `data`), the start of some
+/// other gzip member, non-gzip bytes, or the end.
+fn read_block<R: Read>(r: &mut R, data: &mut Vec<u8>, at: u64) -> io::Result<Next> {
+    let mut hdr = [0u8; 12];
+    let got = read_full(r, &mut hdr)?;
     if got == 0 {
-        return Ok(None);
+        return Ok(Next::End);
+    }
+    if hdr[0] != 0x1f || (got > 1 && hdr[1] != 0x8b) {
+        return Ok(Next::NotGzip(hdr[..got].to_vec()));
     }
     if got < 12 {
-        return Err(bad("truncated BGZF block header"));
+        return Err(truncated(at));
     }
-    if hdr[0] != 0x1f || hdr[1] != 0x8b || hdr[2] != 8 || hdr[3] & 4 == 0 {
-        return Err(bad(
-            "not a BGZF block (file mixes BGZF and plain gzip, or is corrupt)",
-        ));
+    if hdr[2] != 8 {
+        return Err(bad(format!(
+            "the gzip member at byte {at} isn't deflate data (corrupt file?)"
+        )));
+    }
+    if hdr[3] & 4 == 0 {
+        return Ok(Next::Member(hdr.to_vec()));
     }
     let xlen = u16::from_le_bytes([hdr[10], hdr[11]]) as usize;
-    let mut extra = [0u8; 256];
-    if xlen > extra.len() {
-        return Err(bad("BGZF extra field too long"));
+    let mut extra = vec![0u8; xlen];
+    if read_full(r, &mut extra)? < xlen {
+        return Err(truncated(at));
     }
-    r.read_exact(&mut extra[..xlen])?;
     let mut bsize = None;
     let mut i = 0;
     while i + 4 <= xlen {
@@ -124,21 +156,29 @@ fn read_block<R: Read>(r: &mut R, data: &mut Vec<u8>) -> io::Result<Option<(Bloc
         }
         i += 4 + slen;
     }
-    let total = bsize.ok_or_else(|| bad("gzip member without BGZF 'BC' field"))? + 1;
+    let Some(bsize) = bsize else {
+        return Ok(Next::Member([&hdr[..], &extra[..]].concat()));
+    };
+    let total = bsize + 1;
     let rest = total
         .checked_sub(12 + xlen + 8)
-        .ok_or_else(|| bad("BGZF block size too small"))?;
+        .ok_or_else(|| bad(format!("the BGZF block at byte {at} has a bad size")))?;
     let start = data.len();
     data.resize(start + rest + 8, 0);
-    r.read_exact(&mut data[start..])?;
+    if read_full(r, &mut data[start..])? < rest + 8 {
+        data.truncate(start);
+        return Err(truncated(at));
+    }
     let f = &data[start + rest..];
     let crc = u32::from_le_bytes([f[0], f[1], f[2], f[3]]);
     let isize = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
     if isize as usize > 65536 {
-        return Err(bad("BGZF block claims more than 64 KiB of data"));
+        return Err(bad(format!(
+            "the BGZF block at byte {at} claims more than 64 KiB of data"
+        )));
     }
     data.truncate(start + rest);
-    Ok(Some((
+    Ok(Next::Block(
         BlockInfo {
             start,
             clen: rest,
@@ -146,7 +186,208 @@ fn read_block<R: Read>(r: &mut R, data: &mut Vec<u8>) -> io::Result<Option<(Bloc
             isize,
         },
         total as u64,
-    )))
+    ))
+}
+
+/// A buffered BGZF stream that can take back the bytes of a member header
+/// (for a gzip decoder to read again) and counts the bytes consumed.
+struct Src {
+    back: Vec<u8>,
+    pos: usize,
+    inner: BufReader<Box<dyn Read + Send>>,
+    at: u64,
+}
+
+impl Src {
+    fn new(inner: Box<dyn Read + Send>) -> Self {
+        Src {
+            back: Vec::new(),
+            pos: 0,
+            inner: BufReader::with_capacity(1 << 20, inner),
+            at: 0,
+        }
+    }
+
+    fn unread(&mut self, b: &[u8]) {
+        let mut v = b.to_vec();
+        v.extend_from_slice(&self.back[self.pos..]);
+        (self.back, self.pos) = (v, 0);
+        self.at -= b.len() as u64;
+    }
+}
+
+impl io::BufRead for Src {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos < self.back.len() {
+            return Ok(&self.back[self.pos..]);
+        }
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.at += n as u64;
+        if self.pos < self.back.len() {
+            self.pos += n;
+        } else {
+            self.inner.consume(n);
+        }
+    }
+}
+
+impl Read for Src {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        use io::BufRead;
+        let b = self.fill_buf()?;
+        let n = b.len().min(out.len());
+        out[..n].copy_from_slice(&b[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+/// Bytes of a non-BGZF gzip member inflated at a time.
+const MEMBER_CHUNK: usize = 2 << 20;
+
+/// What a reader warns about once it has read to the end.
+#[derive(Default, Clone, Copy)]
+struct EndNote {
+    /// the last block wasn't the empty one htslib ends files with
+    no_eof_marker: bool,
+    /// bytes after the last member that aren't gzip (and not all zero)
+    trailing: Option<u64>,
+}
+
+impl EndNote {
+    fn warn(&self) {
+        if let Some(n) = self.trailing {
+            super::inflate::warn_trailing(n);
+        }
+        if self.no_eof_marker {
+            // like htslib: data may be cut off at a block boundary
+            eprintln!("mmft: warning: BGZF input has no end-of-file marker; it may be truncated");
+        }
+    }
+}
+
+/// Work from a BGZF stream, in order.
+enum Unit {
+    /// whole BGZF blocks, their payloads in `data`, to inflate on any thread
+    Blocks(Vec<u8>, Vec<BlockInfo>),
+    /// the inflated data of a gzip member that isn't a BGZF block (as
+    /// `cat a.fa.gz b.fa.gz` gives when only `a` is BGZF): such a member
+    /// can't be split, so it is inflated here, in turn
+    Inflated(Vec<u8>),
+}
+
+/// Cuts a BGZF stream into [`Unit`]s, about 2 MiB of data each.
+struct Producer {
+    src: Option<Src>,
+    /// the gzip member being inflated, and where it started
+    member: Option<(flate2::bufread::GzDecoder<Src>, u64)>,
+    last_empty: bool,
+    /// an error after some blocks, given once those are out
+    pending: Option<io::Error>,
+    note: EndNote,
+}
+
+impl Producer {
+    fn new(inner: Box<dyn Read + Send>) -> Self {
+        Producer {
+            src: Some(Src::new(inner)),
+            member: None,
+            last_empty: false,
+            pending: None,
+            note: EndNote::default(),
+        }
+    }
+
+    fn next(&mut self) -> io::Result<Option<Unit>> {
+        if let Some(e) = self.pending.take() {
+            return Err(e);
+        }
+        loop {
+            if let Some((dec, at)) = &mut self.member {
+                let mut buf = vec![0u8; MEMBER_CHUNK];
+                let n = read_full(dec, &mut buf).map_err(|e| {
+                    io::Error::new(e.kind(), format!("gzip member at byte {at}: {e}"))
+                })?;
+                if n > 0 {
+                    buf.truncate(n);
+                    return Ok(Some(Unit::Inflated(buf)));
+                }
+                // the member is done, its CRC and length checked: on to
+                // what follows it
+                let (dec, _) = self.member.take().expect("just used");
+                self.src = Some(dec.into_inner());
+                self.last_empty = true;
+            }
+            let Some(src) = self.src.as_mut() else {
+                return Ok(None);
+            };
+            let mut data = Vec::with_capacity(BLOCKS_PER_JOB * 24 * 1024);
+            let mut blocks = Vec::with_capacity(BLOCKS_PER_JOB);
+            while blocks.len() < BLOCKS_PER_JOB {
+                let at = src.at;
+                match read_block(src, &mut data, at) {
+                    Ok(Next::Block(b, _)) => {
+                        self.last_empty = b.isize == 0;
+                        if b.isize > 0 {
+                            blocks.push(b);
+                        }
+                    }
+                    Ok(Next::Member(head)) => {
+                        src.unread(&head);
+                        let src = self.src.take().expect("just used");
+                        self.member = Some((flate2::bufread::GzDecoder::new(src), at));
+                        break;
+                    }
+                    Ok(Next::NotGzip(head)) => {
+                        // ignored with a warning, as gzip does (zero padding
+                        // silently)
+                        let mut n = head.len() as u64;
+                        let mut zero = head.iter().all(|&b| b == 0);
+                        let mut buf = vec![0u8; 1 << 16];
+                        loop {
+                            let k = read_full(src, &mut buf)?;
+                            if k == 0 {
+                                break;
+                            }
+                            zero &= buf[..k].iter().all(|&b| b == 0);
+                            n += k as u64;
+                        }
+                        if !zero {
+                            self.note.trailing = Some(n);
+                        }
+                        self.end();
+                        break;
+                    }
+                    Ok(Next::End) => {
+                        self.end();
+                        break;
+                    }
+                    Err(e) if blocks.is_empty() => return Err(e),
+                    Err(e) => {
+                        self.pending = Some(e);
+                        break;
+                    }
+                }
+            }
+            if !blocks.is_empty() {
+                return Ok(Some(Unit::Blocks(data, blocks)));
+            }
+            if self.member.is_none() && self.pending.is_none() {
+                return Ok(None);
+            }
+            if let Some(e) = self.pending.take() {
+                return Err(e);
+            }
+        }
+    }
+
+    fn end(&mut self) {
+        self.note.no_eof_marker = !self.last_empty;
+        self.src = None;
+    }
 }
 
 fn inflate_block(d: &mut Decompressor, src: &[u8], dst: &mut [u8], crc: u32) -> io::Result<()> {
@@ -166,11 +407,20 @@ struct Job {
     blocks: Vec<BlockInfo>,
 }
 
+/// A [`par_map`] job: blocks to inflate, or data already inflated.
+enum MapJob {
+    Blocks(Job),
+    Inflated(Vec<u8>),
+}
+
 type Chunk = io::Result<(Vec<u8>, usize)>;
 
 /// Parallel, order-preserving BGZF decompressor: a [`Read`] of the
-/// uncompressed stream. A plain gzip stream that isn't BGZF is an error
-/// (use `flate2`, or [`super::input::open`], which picks).
+/// uncompressed stream. Other gzip members in it (a plain `.gz` appended to
+/// a BGZF file, say) are inflated in turn, as gzip would; a plain gzip
+/// stream is better read with [`super::input::open`], which picks. Bytes
+/// after the last member that aren't gzip are ignored with a warning, as
+/// gzip does, and so is a missing end-of-file block, once read to the end.
 pub struct ParReader {
     rx: Receiver<(u64, Chunk)>,
     pending: BTreeMap<u64, Chunk>,
@@ -182,6 +432,8 @@ pub struct ParReader {
     /// gives a job's credit back once its data has been read
     credit: SyncSender<()>,
     done: bool,
+    /// set by the producer at the end of the input
+    note: Arc<Mutex<EndNote>>,
 }
 
 impl ParReader {
@@ -239,55 +491,42 @@ impl ParReader {
             });
         }
 
-        // producer: splits the compressed stream into jobs of whole blocks
+        // producer: splits the compressed stream into jobs of whole blocks,
+        // and inflates any other gzip members itself
+        let note = Arc::new(Mutex::new(EndNote::default()));
+        let note_w = Arc::clone(&note);
         thread::spawn(move || {
-            let mut r = BufReader::with_capacity(1 << 20, inner);
+            let mut p = Producer::new(inner);
             let mut seq = 0u64;
-            let mut last_empty = false;
             loop {
-                let mut data = Vec::with_capacity(BLOCKS_PER_JOB * 24 * 1024);
-                let mut blocks = Vec::with_capacity(BLOCKS_PER_JOB);
-                let mut eof = false;
-                while blocks.len() < BLOCKS_PER_JOB {
-                    match read_block(&mut r, &mut data) {
-                        Ok(Some((b, _))) => {
-                            last_empty = b.isize == 0;
-                            if b.isize > 0 {
-                                blocks.push(b)
-                            }
-                        }
-                        Ok(None) => {
-                            if !last_empty {
-                                // like htslib: data may be cut off at a block boundary
-                                eprintln!(
-                                    "mmft: warning: BGZF input has no end-of-file marker; it may be truncated"
-                                );
-                            }
-                            eof = true;
-                            break;
-                        }
-                        Err(e) => {
-                            if !blocks.is_empty() {
-                                if credits.recv().is_err() {
-                                    return;
-                                }
-                                let _ = job_tx.send(Job { seq, data, blocks });
-                                seq += 1;
-                            }
-                            let _ = res_tx.send((seq, Err(e)));
+                match p.next() {
+                    Ok(Some(unit)) => {
+                        // waits until the reader has used a job (or is gone)
+                        if credits.recv().is_err() {
                             return;
                         }
+                        let sent = match unit {
+                            Unit::Blocks(data, blocks) => {
+                                job_tx.send(Job { seq, data, blocks }).is_ok()
+                            }
+                            Unit::Inflated(buf) => {
+                                let n = buf.len();
+                                res_tx.send((seq, Ok((buf, n)))).is_ok()
+                            }
+                        };
+                        if !sent {
+                            return;
+                        }
+                        seq += 1;
                     }
-                }
-                if !blocks.is_empty() {
-                    // waits until the reader has used a job (or is gone)
-                    if credits.recv().is_err() || job_tx.send(Job { seq, data, blocks }).is_err() {
+                    Ok(None) => {
+                        *note_w.lock().unwrap() = p.note;
                         return;
                     }
-                    seq += 1;
-                }
-                if eof {
-                    return;
+                    Err(e) => {
+                        let _ = res_tx.send((seq, Err(e)));
+                        return;
+                    }
                 }
             }
         });
@@ -302,6 +541,7 @@ impl ParReader {
             pool,
             credit,
             done: false,
+            note,
         }
     }
 }
@@ -331,7 +571,11 @@ impl Read for ParReader {
             };
             match item {
                 None => {
+                    // warned here, not when the producer got there: a reader
+                    // dropped early (one that only looked at the first
+                    // record, say) warns about nothing
                     self.done = true;
+                    self.note.lock().unwrap().warn();
                     return Ok(0);
                 }
                 Some(Err(e)) => {
@@ -372,47 +616,38 @@ where
     W: Fn(&mut S, &[u8]) -> O + Sync,
     C: FnMut(&[u8], O) -> anyhow::Result<()>,
 {
-    let mut r = BufReader::with_capacity(1 << 20, inner);
-    let mut last_empty = false;
-    let mut eof = false;
+    let mut p = Producer::new(inner);
+    let note = Mutex::new(None);
+    let note_ref = &note;
     let pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
-    let produce = move || -> anyhow::Result<Option<Job>> {
-        if eof {
-            return Ok(None);
-        }
-        let mut data = Vec::with_capacity(BLOCKS_PER_JOB * 24 * 1024);
-        let mut blocks = Vec::with_capacity(BLOCKS_PER_JOB);
-        while blocks.len() < BLOCKS_PER_JOB {
-            match read_block(&mut r, &mut data)? {
-                Some((b, _)) => {
-                    last_empty = b.isize == 0;
-                    if b.isize > 0 {
-                        blocks.push(b);
-                    }
-                }
-                None => {
-                    if !last_empty {
-                        eprintln!(
-                            "mmft: warning: BGZF input has no end-of-file marker; it may be truncated"
-                        );
-                    }
-                    eof = true;
-                    break;
-                }
+    let produce = move || -> anyhow::Result<Option<MapJob>> {
+        Ok(match p.next()? {
+            Some(Unit::Blocks(data, blocks)) => Some(MapJob::Blocks(Job {
+                seq: 0,
+                data,
+                blocks,
+            })),
+            Some(Unit::Inflated(buf)) => Some(MapJob::Inflated(buf)),
+            None => {
+                *note_ref.lock().unwrap() = Some(p.note);
+                None
             }
-        }
-        Ok((!blocks.is_empty()).then_some(Job {
-            seq: 0,
-            data,
-            blocks,
-        }))
+        })
     };
     let pool_ref = &pool;
     crate::par::ordered(
         threads,
         produce,
         || (Decompressor::new(), init()),
-        |(d, st), job: Job| -> io::Result<(Vec<u8>, usize, O)> {
+        |(d, st), job: MapJob| -> io::Result<(Vec<u8>, usize, O)> {
+            let job = match job {
+                MapJob::Blocks(job) => job,
+                MapJob::Inflated(buf) => {
+                    let res = work(st, &buf);
+                    let n = buf.len();
+                    return Ok((buf, n, res));
+                }
+            };
             let total: usize = job.blocks.iter().map(|b| b.isize as usize).sum();
             let mut out = pool_ref.lock().unwrap().pop().unwrap_or_default();
             if out.len() < total {
@@ -438,7 +673,12 @@ where
             pool_ref.lock().unwrap().push(out);
             Ok(())
         },
-    )
+    )?;
+    // all of it read: now say what was odd about its end
+    if let Some(n) = note.into_inner().unwrap() {
+        n.warn();
+    }
+    Ok(())
 }
 
 /// Lists every block of a BGZF file as (compressed offset, uncompressed
@@ -452,9 +692,16 @@ pub fn scan_blocks(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     let mut scratch = Vec::with_capacity(65536);
     loop {
         scratch.clear();
-        match read_block(&mut r, &mut scratch)? {
-            None => break,
-            Some((b, csize)) => {
+        match read_block(&mut r, &mut scratch, coff)? {
+            // bytes after the data: ignored (readers warn about them)
+            Next::End | Next::NotGzip(_) => break,
+            Next::Member(_) => {
+                return Err(bad(format!(
+                    "{}: the gzip member at byte {coff} isn't a BGZF block, so the file can't be indexed; recompress it with bgzip or `mmft seq -o out.fa.gz {0}`",
+                    path.display()
+                )))
+            }
+            Next::Block(b, csize) => {
                 // like htslib, empty blocks (the EOF marker) get no entry
                 if b.isize > 0 {
                     out.push((coff, uoff));
@@ -535,8 +782,15 @@ impl RandomReader {
         }
         self.file.seek(SeekFrom::Start(coff))?;
         self.cdata.clear();
-        let (b, csize) = read_block(&mut self.file, &mut self.cdata)?
-            .ok_or_else(|| bad("read past the end of the BGZF data (stale .fai/.gzi?)"))?;
+        let (b, csize) = match read_block(&mut self.file, &mut self.cdata, coff)? {
+            Next::Block(b, csize) => (b, csize),
+            Next::End => return Err(bad("read past the end of the BGZF data (stale .fai/.gzi?)")),
+            Next::Member(_) | Next::NotGzip(_) => {
+                return Err(bad(format!(
+                    "no BGZF block at byte {coff} (stale .fai/.gzi?)"
+                )))
+            }
+        };
         let mut buf = match self.cache.take() {
             Some((.., v)) => v,
             None => Vec::new(),
@@ -838,5 +1092,119 @@ mod tests {
         r.read_exact(&mut buf).unwrap();
         assert_eq!(&buf[..], &data[..1 << 16]);
         drop(r);
+    }
+
+    fn gzip_of(data: &[u8], extra: Option<&[u8]>) -> Vec<u8> {
+        let mut b = flate2::GzBuilder::new();
+        if let Some(x) = extra {
+            b = b.extra(x.to_vec());
+        }
+        let mut e = b.write(Vec::new(), flate2::Compression::new(6));
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// Reads `z` with a ParReader and with par_map, at several thread counts.
+    fn both_ways(z: &[u8]) -> Vec<io::Result<Vec<u8>>> {
+        let mut out = Vec::new();
+        for threads in [1, 3, 8] {
+            let mut back = Vec::new();
+            let r = ParReader::new(Box::new(io::Cursor::new(z.to_vec())), threads)
+                .read_to_end(&mut back);
+            out.push(r.map(|_| back));
+            let mut back = Vec::new();
+            let r = par_map(
+                Box::new(io::Cursor::new(z.to_vec())),
+                threads,
+                || (),
+                |_, d| d.len(),
+                |d, n| {
+                    assert_eq!(d.len(), n);
+                    back.extend_from_slice(d);
+                    Ok(())
+                },
+            );
+            out.push(r.map(|_| back).map_err(|e| io::Error::other(e.to_string())));
+        }
+        out
+    }
+
+    #[test]
+    fn other_gzip_members_are_read_in_turn() {
+        // BGZF, then members without a BC field (no extra field; another
+        // extra subfield; empty; a big one, of several chunks), then BGZF
+        let a = noise();
+        let (b, c, d) = (b"plain member\n".to_vec(), b"XC member\n".to_vec(), noise());
+        let z = [
+            bgzf_of(&a[..3_000_000]),
+            gzip_of(&b, None),
+            gzip_of(&c, Some(b"XC\x02\x00ab")),
+            gzip_of(b"", None),
+            gzip_of(&d[..5_000_000], None),
+            bgzf_of(&a[3_000_000..4_000_000]),
+        ]
+        .concat();
+        let want = [
+            &a[..3_000_000],
+            &b,
+            &c,
+            &d[..5_000_000],
+            &a[3_000_000..4_000_000],
+        ]
+        .concat();
+        for r in both_ways(&z) {
+            assert!(r.unwrap() == want);
+        }
+        // it reads, but has no block list
+        let path = std::env::temp_dir().join(format!("mmft-bgzf-mixed-{}", std::process::id()));
+        std::fs::write(&path, &z).unwrap();
+        let e = scan_blocks(&path).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(e.contains("isn't a BGZF block"), "{e}");
+    }
+
+    #[test]
+    fn bytes_after_the_end_are_ignored_and_cuts_are_errors() {
+        let data = b">a\nACGT\n".repeat(20_000);
+        let z = bgzf_of(&data);
+        for tail in [&b"garbage after the end"[..], &[0u8; 100][..], b"\x1f"] {
+            let t = [&z[..], tail].concat();
+            for r in both_ways(&t) {
+                let r = r.map(|v| v == data);
+                // a lone 0x1f could start a member: cut, so an error
+                assert_eq!(r.is_ok(), tail != b"\x1f", "{tail:?}");
+                if let Ok(same) = r {
+                    assert!(same);
+                }
+            }
+        }
+        // cut anywhere inside a block: an error naming the block
+        let starts = scan_blocks_of(&z);
+        for cut in [5, 12, 17, 30, z.len() - 30, z.len() - 1] {
+            let block = starts
+                .iter()
+                .rev()
+                .find(|&&s| s < cut)
+                .copied()
+                .unwrap_or(0);
+            for r in both_ways(&z[..cut]) {
+                let e = r.unwrap_err().to_string();
+                assert!(
+                    e.contains(&format!("truncated: the block at byte {block} is cut off")),
+                    "cut {cut}: {e}"
+                );
+            }
+        }
+    }
+
+    /// The compressed offsets of the blocks of `z`.
+    fn scan_blocks_of(z: &[u8]) -> Vec<usize> {
+        let (mut at, mut out, mut scratch) = (0usize, Vec::new(), Vec::new());
+        let mut r = io::Cursor::new(z);
+        while let Next::Block(_, size) = read_block(&mut r, &mut scratch, at as u64).unwrap() {
+            out.push(at);
+            at += size as usize;
+        }
+        out
     }
 }

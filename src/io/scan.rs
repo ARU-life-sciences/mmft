@@ -1181,9 +1181,10 @@ where
             }
             // (one thread does better streaming, with inflation on a helper)
             Compression::Bgzf if threads > 1 => {
-                // the first block tells the format
+                // the first byte tells the format (read as the scan will
+                // read it, so a broken file gives the same error)
                 let mut b = [0u8];
-                let n = flate2::read::GzDecoder::new(File::open(p)?).read(&mut b)?;
+                let n = bgzf::ParReader::new(Box::new(File::open(p)?), 1).read(&mut b)?;
                 let first = (n == 1).then_some(b[0]);
                 return by_format(Source::Bgzf(file), first, threads, want, f);
             }

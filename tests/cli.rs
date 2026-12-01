@@ -249,7 +249,7 @@ fn motifs() {
     assert_eq!(l, "s2\t0\t5\tTTTTG\t.\t+\ns2\t11\t16\tTTTTG\t.\t-\n");
     let c = ok(&["locate", "-c", "-p", "CAAAA", p(&f)]);
     assert!(c.contains("s2\tCAAAA\t2\n")); // + at 11, and TTTTG on -
-    // counts name the file for several files or -H, as len and gc do
+                                           // counts name the file for several files or -H, as len and gc do
     let (_d2, g) = fixture("motif2");
     let two = ok(&["locate", "-c", "-p", "CAAAA", p(&f), p(&g)]);
     assert!(two.contains(&format!("{}\ts2\tCAAAA\t2\n", p(&f))));
@@ -1144,16 +1144,36 @@ chrX\tt\tCDS\t1\t3\t.\t+\t0\tID=lost
         ">t1 CDS chr1:3-28(+) gene=g1 name=NAC1\nATGAAATTTGGGTAA\n\
          >t2 CDS chr2:1-16(-) gene=g2\nATGCCCTGA\n"
     );
-    assert!(err.contains("skipped 1 feature(s) on chrX: not in the genome"), "{err}");
+    assert!(
+        err.contains("skipped 1 feature(s) on chrX: not in the genome"),
+        "{err}"
+    );
     let prot = ok(&["features", "-p", "-G", g, a]);
-    assert!(prot.contains("NAC1\nMKFG\n") && prot.contains("g2\nMP\n"), "{prot}");
+    assert!(
+        prot.contains("NAC1\nMKFG\n") && prot.contains("g2\nMP\n"),
+        "{prot}"
+    );
     let tx = ok(&["features", "-t", "exon", "-w", "0", "-G", g, a]);
-    assert!(tx.starts_with(">t1 mRNA chr1:1-30(+) gene=g1 name=NAC1 CDS=3-17\nCCATGAAATTTGGGTAACC\n"), "{tx}");
-    let gene = ok(&["features", "-t", "gene", "-g", "nac1", "-w", "0", "-G", g, a]);
-    assert_eq!(gene, ">g1 gene chr1:1-30(+)\nCCATGAAAGTAAGTTTTAGTTTGGGTAACC\n");
+    assert!(
+        tx.starts_with(">t1 mRNA chr1:1-30(+) gene=g1 name=NAC1 CDS=3-17\nCCATGAAATTTGGGTAACC\n"),
+        "{tx}"
+    );
+    let gene = ok(&[
+        "features", "-t", "gene", "-g", "nac1", "-w", "0", "-G", g, a,
+    ]);
+    assert_eq!(
+        gene,
+        ">g1 gene chr1:1-30(+)\nCCATGAAAGTAAGTTTTAGTTTGGGTAACC\n"
+    );
     let list = ok(&["features", "-l", a]);
-    assert!(list.contains("t1\tNAC1\tCDS\t3\t28\t+\t15\tchr1:join(3..8,20..28)\t\n"), "{list}");
-    assert!(list.contains("t2\tg2\tCDS\t1\t16\t-\t9\tchr2:complement(join(1..4,12..16))\t\n"), "{list}");
+    assert!(
+        list.contains("t1\tNAC1\tCDS\t3\t28\t+\t15\tchr1:join(3..8,20..28)\t\n"),
+        "{list}"
+    );
+    assert!(
+        list.contains("t2\tg2\tCDS\t1\t16\t-\t9\tchr2:complement(join(1..4,12..16))\t\n"),
+        "{list}"
+    );
     // the genome through its .fai, as BGZF with .gzi, or in a ##FASTA section
     ok(&["faidx", g]);
     assert_eq!(ok(&["features", "-w", "0", "-G", g, a]), cds);
@@ -1249,10 +1269,16 @@ fn plain_gzip_on_threads() {
     for j in ["1", "4"] {
         let (out, err, success) = run(&["seq", "-j", j, p(&junk)]);
         assert!(success && out == plain, "-j {j}");
-        assert!(err.contains("ignored 16 bytes after the last gzip member"), "-j {j}: {err}");
+        assert!(
+            err.contains("ignored 16 bytes after the last gzip member"),
+            "-j {j}: {err}"
+        );
     }
     let (out, err, success) = run_stdin(&["seq"], Some(&tail));
-    assert!(success && out == plain && err.contains("ignored 16 bytes"), "{err}");
+    assert!(
+        success && out == plain && err.contains("ignored 16 bytes"),
+        "{err}"
+    );
     // but something that starts like a member must be one; nor a wrong CRC
     let half = d.join("half.fa.gz");
     fs::write(&half, [&gz[..], &[0x1f, 0x8b, 0, 0]].concat()).unwrap();
@@ -1305,4 +1331,61 @@ fn spaces_in_sequence_lines_are_not_bases() {
     fs::write(d.join("inside.fa.fai"), "s\t9\t3\t4\t6\n").unwrap();
     let (_, err, success) = run(&["extract", p(&g), "s:1-4"]);
     assert!(!success && err.contains("don't match its .fai"), "{err}");
+}
+
+#[test]
+fn bgzf_with_other_members_garbage_or_cuts() {
+    // as tidk found: valid gzip that starts as BGZF, then a plain member
+    let d = dir("bgzf-mixed");
+    let a: String = (0..5000)
+        .map(|i| format!(">a{i}\nACGTACGTAC\nGG\n"))
+        .collect();
+    let b = ">b x\nTTTT\n";
+    let src = d.join("a.fa");
+    fs::write(&src, &a).unwrap();
+    let bg = d.join("a.fa.gz");
+    ok(&["seq", "-o", p(&bg), p(&src)]);
+    let z = fs::read(&bg).unwrap();
+    let mixed = d.join("mixed.fa.gz");
+    fs::write(&mixed, [&z[..], &flate_like_gzip(b.as_bytes())].concat()).unwrap();
+    for j in ["1", "4"] {
+        let (out, err, success) = run(&["seq", "-j", j, p(&mixed)]);
+        assert!(success && err.is_empty(), "-j {j}: {err}");
+        assert_eq!(out, format!("{a}{b}"));
+        assert_eq!(
+            ok(&["len", "-j", j, p(&mixed)]).lines().last(),
+            Some("b\t4")
+        );
+    }
+    // it reads, but can't be indexed (a plain member has no blocks), so
+    // faidx says so and extract reads it through
+    let (_, err, success) = run(&["faidx", p(&mixed)]);
+    assert!(!success && err.contains("isn't a BGZF block"), "{err}");
+    assert!(!d.join("mixed.fa.gz.fai").exists());
+    assert_eq!(ok(&["extract", p(&mixed), "b:2-3"]), ">b:2-3\nTT\n");
+    // bytes after the end that aren't gzip: a warning, as gzip gives
+    let junk = d.join("junk.fa.gz");
+    fs::write(&junk, [&z[..], b"junk"].concat()).unwrap();
+    let (out, err, success) = run(&["seq", p(&junk)]);
+    assert!(
+        success && out == a && err.contains("ignored 4 bytes"),
+        "{err}"
+    );
+    // no end-of-file block: one warning, even where the file is read twice
+    // (extract without an index builds one, then fetches)
+    let noeof = d.join("noeof.fa.gz");
+    fs::write(&noeof, &z[..z.len() - 28]).unwrap();
+    let (out, err, success) = run(&["extract", p(&noeof), "a7:3-6"]);
+    assert!(success && out == ">a7:3-6\nGTAC\n", "{err}");
+    assert_eq!(err.matches("no end-of-file marker").count(), 1, "{err}");
+    // cut inside a block: the same error at any thread count
+    let cut = d.join("cut.fa.gz");
+    fs::write(&cut, &z[..z.len() / 2]).unwrap();
+    for j in ["1", "4"] {
+        let (_, err, success) = run(&["stats", "-j", j, p(&cut)]);
+        assert!(
+            !success && err.contains("BGZF input is truncated: the block at byte 0"),
+            "-j {j}: {err}"
+        );
+    }
 }

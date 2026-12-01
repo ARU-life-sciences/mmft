@@ -15,6 +15,20 @@
   bases), and an index fetch that gets fewer bases than asked for is an
   error rather than a short sequence.
 - `mask -l` is about 30% faster on one thread, and building a `.fai` 10%.
+- A BGZF file with other gzip members in it (a plain `.gz` appended to a
+  bgzip file, or a block whose extra field isn't `BC`) was an error ("not a
+  BGZF block"); it is read as gzip reads it now, BGZF blocks in parallel and
+  the other members in turn. Such a file can't have a `.gzi`, so `faidx`
+  says so (before writing anything), and `extract` reads it through.
+- Bytes after the end of a BGZF file that aren't gzip are ignored with a
+  warning, as gzip does and as mmft already did for plain gzip.
+- A BGZF file cut inside a block says so, with the block's byte offset,
+  rather than "failed to fill whole buffer"; the same at any thread count
+  (one cut inside the first block gave a different error on several threads).
+- The "no end-of-file marker" warning was printed twice when an index was
+  built in memory (`extract` without a `.fai`, `Indexed::open_or_build`): a
+  reader that had read ahead to the end but was dropped early warned too. It
+  is printed once, by the reader that reads to the end.
 
 ## 0.6.1 (2026-11-29)
 
