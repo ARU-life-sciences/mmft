@@ -277,9 +277,16 @@ impl Job {
             let How::Hard(c) = self.how else {
                 unreachable!("--lower is hard only")
             };
-            for b in raw.iter_mut() {
-                if b.is_ascii_lowercase() != self.invert && *b != b'\n' && *b != b'\r' {
-                    *b = c;
+            // lowercase letters are bases; other bytes may not be. Every
+            // byte is stored, so the loops vectorise (as blends)
+            if self.invert {
+                for b in raw.iter_mut() {
+                    let hit = !b.is_ascii_lowercase() && seq::is_base(*b);
+                    *b = if hit { c } else { *b };
+                }
+            } else {
+                for b in raw.iter_mut() {
+                    *b = if b.is_ascii_lowercase() { c } else { *b };
                 }
             }
             return;
@@ -289,7 +296,7 @@ impl Job {
         }
         let (mut i, mut pos, mut k) = (0usize, 0usize, 0usize);
         while i < raw.len() && k < ivs.len() {
-            let end = memchr::memchr2(b'\n', b'\r', &raw[i..]).map_or(raw.len(), |x| i + x);
+            let end = seq::find_non_base(&raw[i..]).map_or(raw.len(), |x| i + x);
             let hi = pos + (end - i);
             while k < ivs.len() && ivs[k].0 < hi {
                 let (s, e) = ivs[k];
@@ -310,15 +317,15 @@ impl Job {
     fn piece(&self, sc: &mut Scratch, v: &View, texts: &Pool) -> Res {
         let p = v.piece;
         let m = &p.meta;
-        let n = v.raw.len() - seq::count_newlines(v.raw);
+        let n = v.raw.len() - seq::count_non_bases(v.raw);
         let mut clean = std::mem::take(&mut sc.clean);
         let mut from = 0;
         if let Source::Dust { .. } = self.src {
             clean.clear();
-            seq::strip_newlines(v.before, &mut clean);
+            seq::strip_non_bases(v.before, &mut clean);
             from = clean.len();
-            seq::strip_newlines(v.raw, &mut clean);
-            seq::strip_newlines(v.after, &mut clean);
+            seq::strip_non_bases(v.raw, &mut clean);
+            seq::strip_non_bases(v.after, &mut clean);
         }
         self.regions(sc, id_of(&m.head), p.base, n, &clean, from);
         sc.clean = clean;
@@ -340,7 +347,7 @@ impl Job {
             Some(w) => {
                 let mut s = std::mem::take(&mut sc.seq);
                 s.clear();
-                seq::strip_newlines(v.raw, &mut s);
+                seq::strip_non_bases(v.raw, &mut s);
                 self.mask_bytes(&mut s, &sc.ivs);
                 if p.first() && p.last() {
                     pieces::fasta_into(&mut t, &m.head, &s, w);

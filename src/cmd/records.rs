@@ -824,16 +824,16 @@ pub fn translate(ctx: &Ctx, a: &TranslateArgs, default_frames: &str) -> Result<(
                 let p = v.piece;
                 let (len, b) = (p.meta.len, p.base);
                 fwd.clear();
-                seq::strip_newlines(v.raw, fwd);
+                seq::strip_non_bases(v.raw, fwd);
                 let n = fwd.len() as u64;
                 rc.clear();
                 if need_rc {
-                    seq::strip_newlines(v.before, rc);
+                    seq::strip_non_bases(v.before, rc);
                     rc.extend_from_slice(fwd);
                     seq::revcomp(rc);
                 }
                 if need_fwd {
-                    seq::strip_newlines(v.after, fwd);
+                    seq::strip_non_bases(v.after, fwd);
                 }
                 frames
                     .iter()

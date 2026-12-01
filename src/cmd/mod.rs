@@ -92,7 +92,7 @@ pub fn write_record(
         out.fastq(head, raw, q)
     } else if w.is_fixed() {
         buf.clear();
-        seq::strip_newlines(raw, buf);
+        seq::strip_non_bases(raw, buf);
         out.fasta(head, buf, w.get())
     } else {
         out.fasta_raw(head, raw)
@@ -103,8 +103,8 @@ pub fn write_record(
 /// if it is on a single line.
 pub fn detect_width(raw: &[u8]) -> usize {
     match memchr::memchr(b'\n', raw) {
-        Some(i) if i + 1 < raw.len() && raw[i + 1..].iter().any(|&b| b != b'\n' && b != b'\r') => {
-            i - (i > 0 && raw[i - 1] == b'\r') as usize
+        Some(i) if i + 1 < raw.len() && raw[i + 1..].iter().any(|&b| seq::is_base(b)) => {
+            i - seq::count_non_bases(&raw[..i])
         }
         _ => 0,
     }

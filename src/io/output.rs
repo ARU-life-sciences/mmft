@@ -296,7 +296,7 @@ impl Out {
     ///     let mut wrap = Wrapping::new(3);
     ///     r.stream_seq(fmt, |chunk| {
     ///         bases.clear();
-    ///         mmft::seq::strip_newlines(chunk, &mut bases);
+    ///         mmft::seq::strip_non_bases(chunk, &mut bases);
     ///         Ok(out.put_wrapped(&bases, &mut wrap)?)
     ///     })?;
     ///     out.end_wrapped(&mut wrap)?;

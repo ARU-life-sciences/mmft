@@ -69,7 +69,10 @@ pub struct RecInfo<'a> {
 /// line (which may continue an earlier stretch's last), later complete
 /// lines as runs of identical (bases, bytes) lines, and the unfinished
 /// last line. A record that can be indexed has at most three runs (full
-/// lines, one short line, blank lines), so more marks it `bad`.
+/// lines, one short line, blank lines), so more marks it `bad`. Nor can
+/// one with spaces or tabs before a base of a line (`spaced`): a `.fai`
+/// would put its bases in the wrong places. At the end of a line they are
+/// fine, as `\r` is.
 #[doc(hidden)]
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct LineSum {
@@ -81,6 +84,11 @@ pub struct LineSum {
     /// bytes after the last newline: (bases, bytes)
     pub frag: (u64, u64),
     pub bad: bool,
+    /// a line has a non-base (space, tab, `\r`) before one of its bases
+    pub spaced: bool,
+    /// the unfinished last line has a non-base, so a base after it on the
+    /// same line would make the record `spaced`
+    pub frag_space: bool,
 }
 
 impl LineSum {
@@ -111,9 +119,13 @@ impl LineSum {
 
     /// Appends the summary of the stretch that follows this one.
     fn append(&mut self, o: &LineSum) {
+        // o's first bytes continue this stretch's unfinished line
+        let first_bases = if o.has_nl { o.head.0 } else { o.frag.0 };
+        self.spaced |= o.spaced || (self.frag_space && first_bases > 0);
         if !o.has_nl {
             self.frag.0 += o.frag.0;
             self.frag.1 += o.frag.1;
+            self.frag_space |= o.frag_space;
             return;
         }
         self.close_line(o.head.0, o.head.1);
@@ -121,7 +133,24 @@ impl LineSum {
             self.push_run(b, w, n);
         }
         self.frag = o.frag;
+        self.frag_space = o.frag_space;
         self.bad |= o.bad;
+    }
+
+    /// Notes a piece of a line, `s`, holding `k` non-bases (not `\n`): a
+    /// base after a non-base, here or earlier on the line, marks `spaced`.
+    /// Only the last `k` bytes are looked at, so this costs nothing for
+    /// lines without spaces or `\r`.
+    fn piece(&mut self, s: &[u8], k: usize) {
+        if self.frag_space && s.len() > k {
+            self.spaced = true;
+        }
+        if k > 0 {
+            if s[s.len() - k..].iter().any(|&x| seq::is_base(x)) {
+                self.spaced = true;
+            }
+            self.frag_space = true;
+        }
     }
 
     /// Adds raw bytes `b` (no headers) to the summary.
@@ -129,11 +158,15 @@ impl LineSum {
         let (mut start, mut cr_start) = (0usize, 0usize);
         let cr = seq::line_ends(b, |p, cr_here| {
             let w = p + 1 - start;
-            self.close_line((w - 1 - (cr_here - cr_start)) as u64, w as u64);
+            let k = cr_here - cr_start;
+            self.piece(&b[start..p], k);
+            self.frag_space = false;
+            self.close_line((w - 1 - k) as u64, w as u64);
             start = p + 1;
             cr_start = cr_here;
         });
         let w = b.len() - start;
+        self.piece(&b[start..], cr - cr_start);
         self.frag.0 += (w - (cr - cr_start)) as u64;
         self.frag.1 += w as u64;
     }
@@ -194,7 +227,7 @@ fn add_seq(
         lines.scan(b);
     }
     if !(want.comp || want.runs) {
-        *bases += (b.len() - seq::count_newlines(b)) as u64;
+        *bases += (b.len() - seq::count_non_bases(b)) as u64;
         return;
     }
     for blk in b.chunks(BLOCK) {
@@ -214,14 +247,14 @@ fn add_seq(
 fn n_runs(b: &[u8], mut pos: u64, runs: &mut Vec<(u64, u64)>, from: usize) {
     let mut i = 0;
     while let Some(k) = memchr::memchr2(b'N', b'n', &b[i..]) {
-        pos += (k - seq::count_newlines(&b[i..i + k])) as u64;
+        pos += (k - seq::count_non_bases(&b[i..i + k])) as u64;
         i += k;
         let start = pos;
         while i < b.len() {
             let x = b[i];
             if x | 0x20 == b'n' {
                 pos += 1;
-            } else if x != b'\n' && x != b'\r' {
+            } else if seq::is_base(x) {
                 break;
             }
             i += 1;
@@ -1356,7 +1389,7 @@ mod tests {
     /// whether line starts are known (mapped, streams) or assumed (BGZF).
     #[test]
     fn chunked_matches_sequential() {
-        let data: &[u8] = b">a desc\nACGTNN\nNNac\r\n>b\n\n>c x\r\nNNNN\nnnA>GT\n>d\n>e long header here\nAC\nGTNNNNNNNNNNNNNNNNNNNNNN\nNA\n>f\nACNN\n>g\nACGTNN\n";
+        let data: &[u8] = b">a desc\nACGTNN\nNNac\r\n>b\n\n>c x\r\nNNNN\nnnA>GT\n>d\n>e long header here\nAC\nGTNNNNNNNNNNNNNNNNNNNNNN\nNA\n>f\nACNN\n>g\nACGTNN\n>s1\nACGT \nAC\t \r\nNN \n>s2\nAC GT\nACGT\n>s3\nACGT\nACG\tN\nN  \n>s4\nAN \r\n \n";
         for want in [
             Want::default(),
             Want {

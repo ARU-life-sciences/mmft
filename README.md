@@ -180,6 +180,12 @@ Options shared by every command:
   gives a warning and is ignored, and so does a FASTQ index. Like samtools,
   `faidx` leaves empty sequences out of the `.fai`.
 - A `>` only starts a record at the beginning of a line.
+- **Spaces and tabs** in a FASTA sequence line are not bases, as in samtools:
+  only printable characters other than space count. Lengths, statistics and
+  extracted regions skip them, and `faidx` writes samtools' `.fai`. Records
+  copied through unchanged keep them, as they keep `\r`; `-w` rewrites the
+  lines without them. Spaces inside a line (not only at its end) put the
+  bases where a `.fai` can't find them, so `faidx` refuses such a file.
 - **FASTQ** in gives FASTQ out from the record commands (`grep`, `head`, `seq`,
   `reverse`, `sample`, `sort`, `dedup`, `rename`, `split`, `extract`, `windows`, `contigs`,
   `mask`, `dust -m`, `trim`, `interleave`, `deinterleave`);
@@ -261,6 +267,30 @@ mmft features -t all -l NC_000932.1.gb        # every feature as a table
 mmft features -G asm.fa.gz -p ann.gff3        # proteins of every transcript (gffread -y)
 mmft seq ref.gb > ref.fa                      # GenBank to FASTA
 ```
+
+### Statistics in windows
+
+`windows` writes each window as a record named `ID:START-END`, so any
+per-record command gives one row per window. `windows --bed` lists the same
+windows in the same order, so pasting the two gives BED columns, as in a
+bedGraph.
+
+```sh
+mmft windows -W 10k asm.fa.gz | mmft comp     # A C G T N counts, GC%, masked % per 10 kb
+mmft windows -W 10k asm.fa.gz | mmft gc       # GC fraction per window
+paste <(mmft windows -W 10k --bed asm.fa.gz) \
+      <(mmft windows -W 10k asm.fa.gz | mmft gc | cut -f2) > gc.bedgraph
+mmft windows -W 1M asm.fa.gz | mmft locate -p TTAGGG -c   # telomere repeats per Mb
+mmft windows -W 1k asm.fa.gz | mmft locate -p CG -c       # CpG sites per kb
+mmft windows -W 500 -s 100 -c mito.fa | mmft gc           # sliding, across the origin
+mmft skew -w 10000 asm.fa.gz                  # GC skew and cumulative skew
+```
+
+GC fraction, GC and AT skew, Shannon entropy, and the proportions of each base,
+of Ns and of soft-masked bases all follow from the `comp` counts. They match
+[fasta_windows](https://github.com/tolkit/fasta_windows) in every window of a
+609 Mb assembly. fasta_windows also gives k-mer counts and diversities and CTW
+compressibility per window, and it reads its input with mmft.
 
 ## Library
 

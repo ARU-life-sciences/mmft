@@ -214,7 +214,7 @@ const UNCOUNTED: usize = usize::MAX;
 pub struct Span {
     pub head: Range<usize>,
     pub seq: Range<usize>,
-    /// line-break bytes in `seq`
+    /// bytes in `seq` that aren't bases: line breaks, spaces
     pub nl: usize,
     /// FASTQ: the quality line
     pub qual: Option<Range<usize>>,
@@ -249,11 +249,14 @@ pub struct Span {
 pub struct Record<'a> {
     /// the header line without its `>` or `@` and line ending
     pub head: &'a [u8],
-    /// the raw sequence: multi-line FASTA keeps its `\n`/`\r` bytes
-    /// (FASTQ's is one line, without its line ending)
+    /// the raw sequence: multi-line FASTA keeps its `\n`/`\r` bytes, and
+    /// any spaces or tabs in its lines, which aren't bases
+    /// ([`crate::seq::is_base`]); FASTQ's is one line, without its line
+    /// ending
     pub seq: &'a [u8],
-    /// line-break bytes (`\n`, `\r`) in `seq`, counted while reading
-    /// (unless the reader was told not to): use [`Record::seq_len`]
+    /// bytes in `seq` that aren't bases (line breaks, spaces), counted
+    /// while reading (unless the reader was told not to): use
+    /// [`Record::seq_len`]
     #[doc(hidden)]
     pub nl: usize,
     /// FASTQ: the quality line (then `seq` is one clean line)
@@ -273,40 +276,53 @@ impl<'a> Record<'a> {
         desc_of(self.head)
     }
 
-    /// Number of sequence bases (raw length minus line breaks).
+    /// Number of sequence bases: the raw length minus line breaks, and minus
+    /// any spaces or tabs in a FASTA sequence (as samtools counts them).
     #[inline]
     pub fn seq_len(&self) -> usize {
         if self.nl == UNCOUNTED {
-            return self.seq.len() - seq::count_newlines(self.seq);
+            return self.seq.len() - seq::count_non_bases(self.seq);
         }
         self.seq.len() - self.nl
     }
 
-    /// The sequence without line breaks: lent as it is when its only line
-    /// break ends it (FASTQ, one-line FASTA), else copied without them.
+    /// The sequence's bases, without line breaks or spaces: lent as they
+    /// are when nothing else comes before the last base (FASTQ, one-line
+    /// FASTA), else copied.
     #[inline]
     pub fn bases(&self) -> Cow<'a, [u8]> {
+        if self.qual.is_some() {
+            return Cow::Borrowed(self.seq);
+        }
         let mut t = self.seq;
-        while let [rest @ .., b'\n' | b'\r'] = t {
+        while let [rest @ .., b] = t {
+            if seq::is_base(*b) {
+                break;
+            }
             t = rest;
         }
         let inner = match self.nl {
-            UNCOUNTED => memchr::memchr2(b'\n', b'\r', t).is_some(),
+            UNCOUNTED => seq::find_non_base(t).is_some(),
             n => n > self.seq.len() - t.len(),
         };
         if !inner {
             return Cow::Borrowed(t);
         }
         let mut v = Vec::with_capacity(t.len());
-        seq::strip_newlines(t, &mut v);
+        seq::strip_non_bases(t, &mut v);
         Cow::Owned(v)
     }
 
-    /// Writes the sequence without line breaks into `out` (cleared first).
+    /// Writes the sequence's bases into `out` (cleared first), as
+    /// [`Record::bases`] gives them.
     #[inline]
     pub fn clean_seq(&self, out: &mut Vec<u8>) {
         out.clear();
-        seq::strip_newlines(self.seq, out);
+        if self.qual.is_some() {
+            out.extend_from_slice(self.seq);
+        } else {
+            seq::strip_non_bases(self.seq, out);
+        }
     }
 }
 
@@ -920,7 +936,7 @@ impl Reader {
         if fmt == Format::Fastq {
             let mut n = 0u64;
             self.stream_body(fmt, |c| {
-                n += (c.len() - seq::count_newlines(c)) as u64;
+                n += (c.len() - seq::count_byte(c, b'\r')) as u64;
                 Ok(())
             })?;
             return Ok(Some(n));
@@ -1155,7 +1171,7 @@ mod tests {
             let mut s = vec![];
             let more = r
                 .next_streaming(&mut h, |c| {
-                    seq::strip_newlines(c, &mut s);
+                    seq::strip_non_bases(c, &mut s);
                     Ok(())
                 })
                 .unwrap();

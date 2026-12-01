@@ -320,7 +320,7 @@ fn head_bases(raw: &[u8], n: usize, out: &mut Vec<u8>) {
     let mut take = (n + n / 16 + 64).min(raw.len());
     loop {
         out.clear();
-        seq::strip_newlines(&raw[..take], out);
+        seq::strip_non_bases(&raw[..take], out);
         if out.len() >= n || take == raw.len() {
             break;
         }
@@ -334,7 +334,7 @@ fn tail_bases(raw: &[u8], n: usize, out: &mut Vec<u8>) {
     let mut take = (n + n / 16 + 64).min(raw.len());
     loop {
         out.clear();
-        seq::strip_newlines(&raw[raw.len() - take..], out);
+        seq::strip_non_bases(&raw[raw.len() - take..], out);
         if out.len() >= n || take == raw.len() {
             break;
         }

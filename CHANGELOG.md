@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Spaces and tabs in FASTA sequence lines were counted as bases. They no
+  longer are, as in samtools (htslib counts printable characters other than
+  space): every command's lengths, statistics and regions skip them, and
+  `faidx` writes the `.fai` samtools writes (for 60 bases and a space per
+  line, 60 bases per 62-byte line, not 61). The library's `Record::seq_len`,
+  `Record::bases`, `Fetcher::fetch` and `mmft::seq` functions skip them too
+  (new `seq::is_base`, `count_non_bases` and `strip_non_bases`; the old
+  names still work).
+- `faidx` refuses a sequence with spaces inside its lines, whose bases a
+  `.fai` would misplace (samtools indexes it and then returns the wrong
+  bases), and an index fetch that gets fewer bases than asked for is an
+  error rather than a short sequence.
+- `mask -l` is about 30% faster on one thread, and building a `.fai` 10%.
+
 ## 0.6.1 (2026-11-29)
 
 - The crate's front page on docs.rs asked for `mmft = { version = "0.5" }`

@@ -289,7 +289,9 @@ impl Indexed {
 
 impl Fetcher {
     /// Appends bases `[start, end)` (0-based, half-open) of sequence `e` to
-    /// `out`, without line breaks. `end` is clipped to the sequence. For
+    /// `out`, bases only (no line breaks or spaces). `end` is clipped to the
+    /// sequence, and an error says when the bases aren't where the .fai
+    /// puts them (a stale index, or spaces inside lines). For
     /// BGZF, each read inflates the 64 KiB blocks it touches, and the last
     /// is kept, so nearby reads in order are cheap.
     pub fn fetch(&mut self, e: &Entry, start: u64, end: u64, out: &mut Vec<u8>) -> Result<()> {
@@ -320,7 +322,17 @@ impl Fetcher {
                 String::from_utf8_lossy(&e.name)
             );
         }
-        seq::strip_newlines(raw, out);
+        let had = out.len();
+        seq::strip_non_bases(raw, out);
+        if (out.len() - had) as u64 != end - start {
+            // spaces inside lines (not only at their ends) move the bases
+            // away from where the line lengths put them
+            out.truncate(had);
+            bail!(
+                "sequence {}'s lines don't match its .fai (spaces or tabs inside lines?)",
+                String::from_utf8_lossy(&e.name)
+            );
+        }
         Ok(())
     }
 }
@@ -437,6 +449,15 @@ pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
     scan::records(Some(fasta), threads, want, |rec| {
         let lines = Lines::from_summary(rec.lines);
         let name = id_of(rec.head).to_vec();
+        if rec.lines.spaced {
+            // samtools indexes these, but its offsets then point at the
+            // wrong bases: only spaces at the ends of lines are safe
+            bail!(
+                "sequence '{}' has spaces or tabs inside its lines, so it can't be indexed; rewrite it first, e.g. `mmft seq -w 80 {} > fixed.fa`",
+                String::from_utf8_lossy(&name),
+                fasta.display()
+            );
+        }
         if lines.bad {
             bail!(
                 "sequence '{}' has lines of different lengths, so it can't be indexed; rewrap first, e.g. `mmft seq -w 80 {} > fixed.fa`",

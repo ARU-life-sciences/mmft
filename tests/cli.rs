@@ -1270,3 +1270,39 @@ fn plain_gzip_on_threads() {
         assert!(!success && err.contains("CRC"), "-j {j}: {err}");
     }
 }
+
+#[test]
+fn spaces_in_sequence_lines_are_not_bases() {
+    // spaces and tabs at the ends of lines (and CRLF): not bases, and the
+    // .fai is samtools' (checked with samtools 1.20)
+    let d = dir("spaces");
+    let f = d.join("trailing.fa");
+    fs::write(&f, ">a desc\nACGTAC \nGTACGT \nGG\n>b\nTTTT\t\r\nCC\n").unwrap();
+    assert_eq!(ok(&["len", p(&f)]), "a\t14\nb\t6\n");
+    assert_eq!(
+        ok(&["seq", "-w", "0", p(&f)]),
+        ">a desc\nACGTACGTACGTGG\n>b\nTTTTCC\n"
+    );
+    let want = ">a:5-9\nACGTA\n>b:3-6\nTTCC\n";
+    assert_eq!(
+        ok(&["extract", "--no-index", p(&f), "a:5-9", "b:3-6"]),
+        want
+    );
+    ok(&["faidx", p(&f)]);
+    let fai = fs::read_to_string(d.join("trailing.fa.fai")).unwrap();
+    assert_eq!(fai, "a\t14\t8\t6\t8\nb\t6\t30\t4\t7\n");
+    assert_eq!(ok(&["extract", p(&f), "a:5-9", "b:3-6"]), want);
+    // inside lines: still not bases, but an index would point at the wrong
+    // bytes, so faidx refuses (samtools doesn't) and extract reads the file
+    let g = d.join("inside.fa");
+    fs::write(&g, ">s\nAC GT\nAC GT\nA\n").unwrap();
+    assert_eq!(ok(&["len", p(&g)]), "s\t9\n");
+    let (_, err, success) = run(&["faidx", p(&g)]);
+    assert!(!success && err.contains("spaces or tabs inside"), "{err}");
+    assert_eq!(ok(&["extract", p(&g), "s:3-6"]), ">s:3-6\nGTAC\n");
+    // a .fai made for such a file anyway (as samtools would) is refused
+    // where it would give the wrong bases
+    fs::write(d.join("inside.fa.fai"), "s\t9\t3\t4\t6\n").unwrap();
+    let (_, err, success) = run(&["extract", p(&g), "s:1-4"]);
+    assert!(!success && err.contains("don't match its .fai"), "{err}");
+}

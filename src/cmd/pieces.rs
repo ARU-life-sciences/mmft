@@ -9,6 +9,7 @@
 
 use crate::io::fasta::{Reader, Record};
 use crate::par;
+use crate::seq;
 use anyhow::Result;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -107,7 +108,7 @@ fn back(raw: &[u8], at: usize, bases: usize) -> usize {
     let (mut i, mut n) = (at, 0);
     while i > 0 && n < bases {
         i -= 1;
-        n += (raw[i] != b'\n' && raw[i] != b'\r') as usize;
+        n += seq::is_base(raw[i]) as usize;
     }
     i
 }
@@ -116,7 +117,7 @@ fn back(raw: &[u8], at: usize, bases: usize) -> usize {
 fn fwd(raw: &[u8], at: usize, bases: usize) -> usize {
     let (mut i, mut n) = (at, 0);
     while i < raw.len() && n < bases {
-        n += (raw[i] != b'\n' && raw[i] != b'\r') as usize;
+        n += seq::is_base(raw[i]) as usize;
         i += 1;
     }
     i

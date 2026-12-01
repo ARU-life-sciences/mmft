@@ -1,19 +1,21 @@
-//! Byte-level sequence kernels: composition, newline stripping, reverse
-//! complement and IUPAC motif search.
+//! Byte-level sequence kernels: composition, stripping line breaks,
+//! reverse complement and IUPAC motif search.
 //!
 //! They take raw sequence (multi-line FASTA's line breaks and all) where
-//! that makes sense, so a [`crate::Record::seq`] can go straight in.
+//! that makes sense, so a [`crate::Record::seq`] can go straight in. Only
+//! printable, non-space bytes are bases ([`is_base`], as htslib reads
+//! FASTA): line breaks, and spaces or tabs in a sequence line, are not.
 //!
 //! ```
 //! use mmft::seq;
 //!
-//! let raw = b"ACGTN\nacgu\n";
+//! let raw = b"ACGTN \nacgu\r\n";
 //! let mut comp = mmft::Comp::default();
 //! seq::composition(raw, &mut comp);
-//! assert_eq!((comp.acgt(), comp.gc(), comp.n, comp.lower, comp.nl), (8, 4, 1, 4, 2));
+//! assert_eq!((comp.acgt(), comp.gc(), comp.n, comp.lower, comp.nl), (8, 4, 1, 4, 4));
 //!
 //! let mut clean = Vec::new();
-//! seq::strip_newlines(raw, &mut clean);
+//! seq::strip_non_bases(raw, &mut clean);
 //! assert_eq!(clean, b"ACGTNacgu");
 //! seq::revcomp(&mut clean); // IUPAC aware, case kept, U read as T
 //! assert_eq!(clean, b"acgtNACGT");
@@ -49,6 +51,57 @@ macro_rules! multiversion {
 
 const LANES: usize = 32;
 
+/// Whether byte `b` is a base: printable and not a space (`!` to `~`, C's
+/// `isgraph`), which is what htslib counts as a base when it indexes FASTA.
+/// Line breaks, spaces, tabs and other control or non-ASCII bytes in a
+/// sequence are not bases, and every reader skips them.
+///
+/// ```
+/// use mmft::seq::is_base;
+/// assert!(is_base(b'A') && is_base(b'n') && is_base(b'*') && is_base(b'-'));
+/// assert!(!is_base(b'\n') && !is_base(b'\r') && !is_base(b' ') && !is_base(b'\t'));
+/// ```
+#[inline(always)]
+pub fn is_base(b: u8) -> bool {
+    // one signed compare, which vectorises to one instruction: adding 0x5f
+    // maps `!`..=`~` to -128..=-35 and every other byte above that (an
+    // unsigned range test made the counting loops 2.4x slower)
+    (b.wrapping_add(0x5f) as i8) < -34
+}
+
+/// The top bit of each byte of `x` (8 bytes, little-endian) that isn't a
+/// base. Per byte, with the top bit cleared to `y` (so nothing carries into
+/// the next byte): `y + 0x5f` reaches 0x80 from `!` up, and `y + 1` from
+/// DEL up; a set top bit in `x` itself is non-ASCII.
+#[inline(always)]
+fn non_base_bits(x: u64) -> u64 {
+    const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    const TOP: u64 = 0x8080_8080_8080_8080;
+    let y = x & LOW7;
+    let from_bang = y.wrapping_add(0x5f5f_5f5f_5f5f_5f5f);
+    let from_del = y.wrapping_add(0x0101_0101_0101_0101);
+    !(from_bang & !from_del & !x) & TOP
+}
+
+/// Position of the first byte in `s` that isn't a base ([`is_base`]).
+#[inline]
+pub fn find_non_base(s: &[u8]) -> Option<usize> {
+    let mut words = s.chunks_exact(8);
+    let mut at = 0;
+    for w in &mut words {
+        let m = non_base_bits(u64::from_le_bytes(w.try_into().unwrap()));
+        if m != 0 {
+            return Some(at + m.trailing_zeros() as usize / 8);
+        }
+        at += 8;
+    }
+    words
+        .remainder()
+        .iter()
+        .position(|&b| !is_base(b))
+        .map(|k| at + k)
+}
+
 multiversion! {
     /// Number of bytes equal to `c`.
     pub fn count_byte(s: &[u8], c: u8) -> usize {
@@ -68,27 +121,78 @@ multiversion! {
     }
 }
 
-multiversion! {
-    /// Number of `\n` plus `\r` bytes.
-    pub fn count_newlines(s: &[u8]) -> usize {
-        let mut total = 0usize;
-        for block in s.chunks(255 * LANES) {
-            let mut acc = [0u8; LANES];
-            let mut it = block.chunks_exact(LANES);
-            for x in &mut it {
-                for i in 0..LANES {
-                    acc[i] += ((x[i] == b'\n') | (x[i] == b'\r')) as u8;
-                }
-            }
-            total += acc.iter().map(|&v| v as usize).sum::<usize>();
-            total += it
-                .remainder()
-                .iter()
-                .filter(|&&b| b == b'\n' || b == b'\r')
-                .count();
+/// Number of bytes that aren't bases ([`is_base`]): line breaks, and any
+/// spaces or tabs.
+///
+/// Written out rather than left to LLVM, which vectorises a byte range
+/// test poorly here (a third of the speed of the two equality tests that
+/// counted only `\n` and `\r`).
+#[inline]
+pub fn count_non_bases(s: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // Safety: AVX2 support was just checked.
+            return unsafe { count_non_bases_avx2(s) };
         }
-        total
     }
+    count_non_bases_swar(s)
+}
+
+/// [`count_non_bases`] 8 bytes at a time, without SIMD.
+fn count_non_bases_swar(s: &[u8]) -> usize {
+    let mut words = s.chunks_exact(8);
+    let mut n = 0usize;
+    for w in &mut words {
+        n += non_base_bits(u64::from_le_bytes(w.try_into().unwrap())).count_ones() as usize;
+    }
+    n + words.remainder().iter().filter(|&&b| !is_base(b)).count()
+}
+
+/// 128 bytes at a time, counted in byte lanes (compare results subtracted,
+/// -1 per hit) and summed every 63 blocks so no lane overflows.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_non_bases_avx2(s: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_si256();
+    let p = s.as_ptr();
+    let (mut i, mut n, mut acc, mut rounds) = (0usize, 0usize, zero, 0);
+    while i + 128 <= s.len() {
+        for k in 0..4 {
+            let v = _mm256_loadu_si256(p.add(i + 32 * k) as *const __m256i);
+            acc = _mm256_sub_epi8(acc, non_base_lanes(v));
+        }
+        rounds += 1;
+        if rounds == 63 {
+            n += lanes_sum(acc);
+            acc = zero;
+            rounds = 0;
+        }
+        i += 128;
+    }
+    n + lanes_sum(acc) + count_non_bases_swar(&s[i..])
+}
+
+/// AVX2: the sum of the 32 byte lanes of `acc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn lanes_sum(acc: std::arch::x86_64::__m256i) -> usize {
+    use std::arch::x86_64::*;
+    let t = _mm256_sad_epu8(acc, _mm256_setzero_si256());
+    (_mm256_extract_epi64::<0>(t)
+        + _mm256_extract_epi64::<1>(t)
+        + _mm256_extract_epi64::<2>(t)
+        + _mm256_extract_epi64::<3>(t)) as usize
+}
+
+/// The old name of [`count_non_bases`], which it is: it counts spaces and
+/// tabs too, not only `\n` and `\r`.
+#[doc(hidden)]
+#[inline]
+pub fn count_newlines(s: &[u8]) -> usize {
+    count_non_bases(s)
 }
 
 /// Base composition counts, from [`composition`]. Letters are counted in
@@ -107,7 +211,8 @@ pub struct Comp {
     pub n: u64,
     /// lowercase (soft-masked) letters, of any kind
     pub lower: u64,
-    /// line-break bytes (`\n`, `\r`)
+    /// bytes that aren't bases ([`is_base`]): line breaks (`\n`, `\r`),
+    /// and any spaces or tabs
     pub nl: u64,
 }
 
@@ -157,7 +262,7 @@ multiversion! {
                     t[i] += ((l == b't') | (l == b'u')) as u8;
                     n[i] += (l == b'n') as u8;
                     lo[i] += (b.wrapping_sub(b'a') < 26) as u8;
-                    nl[i] += ((b == b'\n') | (b == b'\r')) as u8;
+                    nl[i] += !is_base(b) as u8;
                 }
             }
             let s = |v: &[u8; LANES]| v.iter().map(|&x| x as u64).sum::<u64>();
@@ -176,14 +281,28 @@ multiversion! {
                 out.t += ((l == b't') | (l == b'u')) as u64;
                 out.n += (l == b'n') as u64;
                 out.lower += (b.wrapping_sub(b'a') < 26) as u64;
-                out.nl += ((b == b'\n') | (b == b'\r')) as u64;
+                out.nl += !is_base(b) as u64;
             }
         }
     }
 }
 
-/// Position of the first `>` in `s` (None if absent) and the number of line
-/// breaks (`\n`, `\r`) before it, in one pass.
+/// AVX2: 0xff in each byte lane of `v` that isn't a base ([`is_base`]).
+/// Adding 0x5f maps the bases, 0x21..=0x7e, to -128..=-35 as signed bytes,
+/// and every other byte above that.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn non_base_lanes(v: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    _mm256_cmpgt_epi8(
+        _mm256_add_epi8(v, _mm256_set1_epi8(0x5f)),
+        _mm256_set1_epi8(-35),
+    )
+}
+
+/// Position of the first `>` in `s` (None if absent) and the number of
+/// bytes before it that aren't bases (line breaks, spaces), in one pass.
 #[doc(hidden)]
 #[inline]
 pub fn find_gt_count_nl(s: &[u8]) -> (Option<usize>, usize) {
@@ -199,24 +318,22 @@ pub fn find_gt_count_nl(s: &[u8]) -> (Option<usize>, usize) {
 
 fn find_gt_count_nl_scalar(s: &[u8]) -> (Option<usize>, usize) {
     match memchr(b'>', s) {
-        Some(i) => (Some(i), count_newlines(&s[..i])),
-        None => (None, count_newlines(s)),
+        Some(i) => (Some(i), count_non_bases(&s[..i])),
+        None => (None, count_non_bases(s)),
     }
 }
 
 /// 128 bytes at a time: `>` is tested for once per block (four compares
-/// ORed), and line breaks are counted in byte lanes (compare results
+/// ORed), and non-bases are counted in byte lanes (compare results
 /// subtracted, -1 per hit), summed every 63 blocks so no lane overflows.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn find_gt_count_nl_avx2(s: &[u8]) -> (Option<usize>, usize) {
     use std::arch::x86_64::*;
     let gt = _mm256_set1_epi8(b'>' as i8);
-    let nl = _mm256_set1_epi8(b'\n' as i8);
-    let cr = _mm256_set1_epi8(b'\r' as i8);
     let zero = _mm256_setzero_si256();
     let p = s.as_ptr();
-    let breaks = |v: __m256i| _mm256_or_si256(_mm256_cmpeq_epi8(v, nl), _mm256_cmpeq_epi8(v, cr));
+    let breaks = |v: __m256i| non_base_lanes(v);
     let lanes_sum = |acc: __m256i| -> usize {
         let t = _mm256_sad_epu8(acc, zero);
         (_mm256_extract_epi64::<0>(t)
@@ -257,8 +374,9 @@ unsafe fn find_gt_count_nl_avx2(s: &[u8]) -> (Option<usize>, usize) {
     (hit.map(|h| h + i), n + m)
 }
 
-/// Calls `f(p, cr)` for every `\n` in `s`, with its position and the
-/// number of `\r` bytes before it; returns the total number of `\r`.
+/// Calls `f(p, k)` for every `\n` in `s`, with its position and the number
+/// of other bytes before it that aren't bases (`\r`, spaces, tabs); returns
+/// the total number of those.
 #[doc(hidden)]
 #[inline]
 pub fn line_ends<F: FnMut(usize, usize)>(s: &[u8], f: F) -> usize {
@@ -281,7 +399,7 @@ fn line_ends_scalar<F: FnMut(usize, usize)>(
     for (p, &x) in s.iter().enumerate().skip(from) {
         if x == b'\n' {
             f(p, cr);
-        } else if x == b'\r' {
+        } else if !is_base(x) {
             cr += 1;
         }
     }
@@ -293,37 +411,54 @@ fn line_ends_scalar<F: FnMut(usize, usize)>(
 unsafe fn line_ends_avx2<F: FnMut(usize, usize)>(s: &[u8], mut f: F) -> usize {
     use std::arch::x86_64::*;
     let nl = _mm256_set1_epi8(b'\n' as i8);
-    let crv = _mm256_set1_epi8(b'\r' as i8);
     let p = s.as_ptr();
-    let mask = |v: __m256i, c: __m256i| _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, c)) as u32 as u64;
+    let mask = |v: __m256i| _mm256_movemask_epi8(v) as u32 as u64;
     let (mut i, mut cr) = (0usize, 0usize);
     while i + 64 <= s.len() {
         let a = _mm256_loadu_si256(p.add(i) as *const __m256i);
         let b = _mm256_loadu_si256(p.add(i + 32) as *const __m256i);
-        let mut nlm = mask(a, nl) | (mask(b, nl) << 32);
-        let crm = mask(a, crv) | (mask(b, crv) << 32);
-        while nlm != 0 {
-            let k = nlm.trailing_zeros();
-            f(
-                i + k as usize,
-                cr + (crm & ((1u64 << k) - 1)).count_ones() as usize,
-            );
-            nlm &= nlm - 1;
+        let mut nlm = mask(_mm256_cmpeq_epi8(a, nl)) | (mask(_mm256_cmpeq_epi8(b, nl)) << 32);
+        // the other non-bases (`\r`, spaces): all of them but the `\n`s
+        let crm = (mask(non_base_lanes(a)) | (mask(non_base_lanes(b)) << 32)) ^ nlm;
+        if crm == 0 {
+            // the usual block: nothing to count before each line end
+            while nlm != 0 {
+                f(i + nlm.trailing_zeros() as usize, cr);
+                nlm &= nlm - 1;
+            }
+        } else {
+            while nlm != 0 {
+                let k = nlm.trailing_zeros();
+                f(
+                    i + k as usize,
+                    cr + (crm & ((1u64 << k) - 1)).count_ones() as usize,
+                );
+                nlm &= nlm - 1;
+            }
+            cr += crm.count_ones() as usize;
         }
-        cr += crm.count_ones() as usize;
         i += 64;
     }
     line_ends_scalar(s, i, cr, f)
 }
 
-/// Appends `src` to `out` with every `\n` and `\r` removed (the bytes
-/// `count_newlines` counts, so lengths always agree).
+/// Appends the bases of `src` to `out`: every byte that isn't one
+/// ([`is_base`]: line breaks, spaces, tabs) is left out, the bytes
+/// [`count_non_bases`] counts, so lengths always agree.
 #[inline]
-pub fn strip_newlines(src: &[u8], out: &mut Vec<u8>) {
+pub fn strip_non_bases(src: &[u8], out: &mut Vec<u8>) {
     strip_into::<false>(src, out)
 }
 
-/// Like `strip_newlines`, but each base is replaced by its class bit for
+/// The old name of [`strip_non_bases`], which it is: it drops spaces and
+/// tabs too, not only `\n` and `\r`.
+#[doc(hidden)]
+#[inline]
+pub fn strip_newlines(src: &[u8], out: &mut Vec<u8>) {
+    strip_non_bases(src, out)
+}
+
+/// Like [`strip_non_bases`], but each base is replaced by its class bit for
 /// motif matching: A=1 C=2 G=4 T=8 N=16 (either case), anything else 0.
 #[inline]
 pub fn strip_classify(src: &[u8], out: &mut Vec<u8>) {
@@ -357,7 +492,7 @@ fn strip_into<const CLASSIFY: bool>(src: &[u8], out: &mut Vec<u8>) {
 
 fn strip_scalar(src: &[u8], out: &mut Vec<u8>) {
     let mut s = src;
-    while let Some(i) = memchr::memchr2(b'\n', b'\r', s) {
+    while let Some(i) = find_non_base(s) {
         out.extend_from_slice(&s[..i]);
         s = &s[i + 1..];
     }
@@ -368,7 +503,7 @@ fn strip_scalar(src: &[u8], out: &mut Vec<u8>) {
 /// that a piece stays in L2 cache while it is transformed and written.
 pub const PIECE: usize = 1 << 16;
 
-/// Calls `f` with the clean (newline-free) sequence of `raw` in order, one
+/// Calls `f` with the clean sequence (bases only) of `raw` in order, one
 /// cache-sized piece at a time (in `buf`, which `f` may modify).
 #[inline]
 pub fn clean_pieces<E, F>(raw: &[u8], buf: &mut Vec<u8>, mut f: F) -> Result<(), E>
@@ -377,7 +512,7 @@ where
 {
     for w in raw.chunks(PIECE) {
         buf.clear();
-        strip_newlines(w, buf);
+        strip_non_bases(w, buf);
         if !buf.is_empty() {
             f(buf)?;
         }
@@ -406,7 +541,7 @@ where
 {
     for w in raw.rchunks(PIECE) {
         buf.clear();
-        strip_newlines(w, buf);
+        strip_non_bases(w, buf);
         if !buf.is_empty() {
             revcomp(buf);
             f(buf)?;
@@ -415,10 +550,11 @@ where
     Ok(())
 }
 
-/// Calls `f` with each run of `src` between line breaks (skipping empties).
+/// Calls `f` with each run of bases in `src`, between line breaks or
+/// spaces (skipping empties).
 #[inline]
 pub fn for_each_piece<F: FnMut(&[u8])>(src: &[u8], mut f: F) {
-    for piece in src.split(|&b| b == b'\n' || b == b'\r') {
+    for piece in src.split(|&b| !is_base(b)) {
         if !piece.is_empty() {
             f(piece);
         }
@@ -440,9 +576,9 @@ const fn make_class() -> [u8; 256] {
 /// Base -> class bit for motif matching (see `strip_classify`).
 pub static CLASS: [u8; 256] = make_class();
 
-/// Copies `src` to `dst` without line breaks (classifying bases if asked),
-/// 32 bytes at a time: a block without breaks is one store; otherwise each
-/// piece between breaks is one (overlapping) store. Returns the bytes
+/// Copies the bases of `src` to `dst` (classifying them if asked), 32 bytes
+/// at a time: a block of bases only is one store; otherwise each piece
+/// between non-bases is one (overlapping) store. Returns the bytes
 /// written. `dst` must have room for `src.len()` bytes.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -450,8 +586,6 @@ unsafe fn strip_avx2<const CLASSIFY: bool>(src: &[u8], dst: *mut u8) -> usize {
     use std::arch::x86_64::*;
     let n = src.len();
     let p = src.as_ptr();
-    let nl = _mm256_set1_epi8(b'\n' as i8);
-    let cr = _mm256_set1_epi8(b'\r' as i8);
     // classes by low nibble, valid only where the (upper-cased) byte is the
     // letter expected for that nibble: A=0x41 C=0x43 T=0x54 G=0x47 N=0x4e
     let mut cls_t = [0u8; 32];
@@ -481,10 +615,7 @@ unsafe fn strip_avx2<const CLASSIFY: bool>(src: &[u8], dst: *mut u8) -> usize {
     // o <= i, and i + 64 <= n: every 32-byte load and store stays in bounds
     while i + 64 <= n {
         let v = _mm256_loadu_si256(p.add(i) as *const __m256i);
-        let mut m = _mm256_movemask_epi8(_mm256_or_si256(
-            _mm256_cmpeq_epi8(v, nl),
-            _mm256_cmpeq_epi8(v, cr),
-        )) as u32;
+        let mut m = _mm256_movemask_epi8(non_base_lanes(v)) as u32;
         if m == 0 {
             _mm256_storeu_si256(dst.add(o) as *mut __m256i, map(v));
             o += 32;
@@ -507,7 +638,7 @@ unsafe fn strip_avx2<const CLASSIFY: bool>(src: &[u8], dst: *mut u8) -> usize {
     }
     while i < n {
         let b = *p.add(i);
-        if b != b'\n' && b != b'\r' {
+        if is_base(b) {
             *dst.add(o) = if CLASSIFY { CLASS[b as usize] } else { b };
             o += 1;
         }
@@ -809,11 +940,55 @@ pub fn is_n(b: u8) -> bool {
 mod tests {
     use super::*;
 
+    /// C's isgraph, written out: the bytes htslib counts as bases.
+    fn graph(b: u8) -> bool {
+        (0x21..=0x7e).contains(&b)
+    }
+
+    #[test]
+    fn every_byte_is_a_base_or_not_as_htslib_says() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        for b in 0..=255u8 {
+            assert_eq!(is_base(b), graph(b), "byte {b:#x}");
+        }
+        // each byte value at every offset of a 64-byte block, so the SIMD
+        // lanes and the scalar tails all see it
+        for b in 0..=255u8 {
+            for at in 0..64 {
+                let mut s = vec![b'A'; 200];
+                s[at] = b;
+                s[at + 100] = b;
+                let n = if graph(b) { 0 } else { 2 };
+                assert_eq!(count_non_bases(&s), n, "byte {b:#x} at {at}");
+                assert_eq!(count_non_bases_swar(&s), n, "byte {b:#x} at {at}");
+                let mut c = Comp::default();
+                composition(&s, &mut c);
+                assert_eq!(c.nl, n as u64);
+                let mut o = Vec::new();
+                strip_non_bases(&s, &mut o);
+                assert_eq!(o.len(), 200 - n);
+                let mut k = Vec::new();
+                strip_classify(&s, &mut k);
+                assert_eq!(k.len(), 200 - n);
+                assert_eq!(find_non_base(&s), (!graph(b)).then_some(at));
+                if b != b'>' {
+                    assert_eq!(find_gt_count_nl(&s), (None, n), "byte {b:#x} at {at}");
+                }
+                if b != b'\n' {
+                    let mut ends = 0;
+                    assert_eq!(line_ends(&s, |_, _| ends += 1), n);
+                    assert_eq!(ends, 0);
+                }
+            }
+        }
+        assert_eq!(count_non_bases(&all), 256 - 94);
+    }
+
     #[test]
     fn counts_match_naive() {
         let mut s = Vec::new();
         for i in 0..20000u32 {
-            let alpha = b"ACGTNacgtn\nRY\r-";
+            let alpha = b"ACGTNacgtn\nRY\r- \t\x7f\xa0~!";
             s.push(alpha[(i.wrapping_mul(2654435761) >> 7) as usize % alpha.len()]);
         }
         for len in [
@@ -832,10 +1007,7 @@ mod tests {
                 count_byte(x, b'A'),
                 x.iter().filter(|&&b| b == b'A').count()
             );
-            assert_eq!(
-                count_newlines(x),
-                x.iter().filter(|&&b| b == b'\n' || b == b'\r').count()
-            );
+            assert_eq!(count_non_bases(x), x.iter().filter(|&&b| !graph(b)).count());
             let mut c = Comp::default();
             composition(x, &mut c);
             let cnt = |p: &dyn Fn(u8) -> bool| x.iter().filter(|&&b| p(b)).count() as u64;
@@ -843,7 +1015,7 @@ mod tests {
             assert_eq!(c.g, cnt(&|b| b == b'G' || b == b'g'));
             assert_eq!(c.n, cnt(&|b| b == b'N' || b == b'n'));
             assert_eq!(c.lower, cnt(&|b| b.is_ascii_lowercase()));
-            assert_eq!(c.nl, cnt(&|b| b == b'\n' || b == b'\r'));
+            assert_eq!(c.nl, cnt(&|b| !graph(b)));
         }
     }
 
@@ -882,7 +1054,7 @@ mod tests {
             let s: Vec<u8> = (0..len)
                 .map(|_| {
                     x = x.wrapping_mul(1103515245).wrapping_add(12345);
-                    b"AC\n\rG"[(x >> 16) as usize % 5]
+                    b"AC\n\rG \t\xff"[(x >> 16) as usize % 8]
                 })
                 .collect();
             let mut got = vec![];
@@ -892,7 +1064,7 @@ mod tests {
             for (p, &b) in s.iter().enumerate() {
                 if b == b'\n' {
                     want.push((p, cr));
-                } else if b == b'\r' {
+                } else if !graph(b) {
                     cr += 1;
                 }
             }
@@ -907,7 +1079,7 @@ mod tests {
             let mut s: Vec<u8> = (0..len)
                 .map(|_| {
                     x = x.wrapping_mul(1103515245).wrapping_add(12345);
-                    b"ACGT\n\rNa"[(x >> 16) as usize % 8]
+                    b"ACGT\n\rNa \t"[(x >> 16) as usize % 10]
                 })
                 .collect();
             assert_eq!(
@@ -941,7 +1113,7 @@ mod tests {
             t[at] = b'>';
             assert_eq!(find_gt_count_nl(&t), find_gt_count_nl_scalar(&t), "at {at}");
         }
-        assert_eq!(find_gt_count_nl(&s), (None, count_newlines(&s)));
+        assert_eq!(find_gt_count_nl(&s), (None, count_non_bases(&s)));
     }
 
     #[test]
@@ -999,7 +1171,7 @@ mod tests {
     #[test]
     fn strip() {
         let mut o = vec![];
-        strip_newlines(b"AC\r\nGT\n\nA\r", &mut o);
+        strip_non_bases(b"AC\r\nGT \n\nA\t\r", &mut o);
         assert_eq!(o, b"ACGTA");
         // SIMD and scalar paths agree with a naive filter, for every line
         // layout (dense breaks, CRLF, none) and length, appending to `out`
@@ -1013,7 +1185,7 @@ mod tests {
                         if r < density / 2 {
                             b'\n'
                         } else if r < density {
-                            b'\r'
+                            b"\r \t\x00\x80"[r as usize % 5]
                         } else {
                             b"ACGTN"[r as usize % 5]
                         }
@@ -1021,11 +1193,11 @@ mod tests {
                     .collect();
                 let want: Vec<u8> = b"xy"
                     .iter()
-                    .chain(s.iter().filter(|&&b| b != b'\n' && b != b'\r'))
+                    .chain(s.iter().filter(|&&b| graph(b)))
                     .copied()
                     .collect();
                 let mut a = b"xy".to_vec();
-                strip_newlines(&s, &mut a);
+                strip_non_bases(&s, &mut a);
                 assert_eq!(a, want, "len {len} density {density}");
                 let mut b = b"xy".to_vec();
                 strip_scalar(&s, &mut b);
