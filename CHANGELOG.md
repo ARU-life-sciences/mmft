@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.1 (unreleased)
+
+The `mmft` command is unchanged.
+
+New in the library:
+
+- `mmft::fasta_pieces` reads FASTA on every thread in pieces, as
+  `fastq_records` does for FASTQ reads. The input is cut into chunks of
+  about 4 MiB at any byte (mapped files, BGZF jobs inflated by the worker
+  that reads them, streams), and each worker hands its function the
+  `mmft::Piece`s of the records in its chunk: a short record whole, a
+  chromosome in a piece per chunk. A record's first piece has its header,
+  its last has `last` set, and the pieces' raw bytes, joined, are the
+  record's `Record::raw`, whatever the thread count or where the cuts fall.
+  `Piece` has `id`, `desc`, `seq_len`, `bases` and `push_bases`. This is
+  the public form of what mmkt did with hidden items (`Reader::take_rest`,
+  `par::ordered`, `bgzf::par_map`), which are unchanged.
+
 ## 0.7.0 (Afrocirsium)
 
 The `mmft` command's output is unchanged. The library has breaking changes,

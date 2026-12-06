@@ -304,7 +304,9 @@ mmft's readers are a Rust library too: `mmft::open` and `Reader` read
 records in order (from the memory map or buffer, without copying;
 `open_with_threads` sets how many threads inflate BGZF);
 `mmft::fastq_map` runs a function on every read on all threads and hands the
-results back in order (`fastq_records` is its full form); `mmft::scan`
+results back in order (`fastq_records` is its full form);
+`mmft::fasta_pieces` hands FASTA records to every thread in pieces, so even
+one chromosome is read on all of them; `mmft::scan`
 summarises every record (length, composition, N runs) on all threads;
 `Indexed` reads regions such as `chr1:1001-2000` through `.fai`/`.gzi`, and
 `io::bgzf::RandomReader` reads BGZF by the virtual offsets of a tabix or CSI

@@ -1135,7 +1135,7 @@ impl ParWriter {
     }
 }
 
-fn compress_block(c: &mut Compressor, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) fn compress_block(c: &mut Compressor, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let bound = c.deflate_compress_bound(raw.len());
     let start = out.len();
     out.resize(start + 18 + bound + 8, 0);

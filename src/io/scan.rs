@@ -3,6 +3,7 @@
 //! re-exported as [`crate::scan`]), and any per-read work on FASTQ in
 //! parallel ([`fastq_records`]). Both give the same results, in input
 //! order, as reading record by record would, whatever the thread count.
+//! For any work on FASTA records on every core, see [`super::pieces`].
 //!
 //! # How it works
 //!
@@ -202,7 +203,7 @@ struct Seg {
 /// Bytes handled at a time inside a chunk: the `>` search and the counting
 /// both run on it while it is in L1/L2.
 const BLOCK: usize = 1 << 16;
-const CHUNK: usize = 4 << 20;
+pub(super) const CHUNK: usize = 4 << 20;
 
 impl Seg {
     /// Adds raw sequence bytes (line breaks allowed) that follow this segment.
@@ -863,7 +864,7 @@ fn fq_rec<'a>(b: &'a [u8], h: Range<usize>, s: Range<usize>, q: Range<usize>) ->
 
 /// Stops `fastq_records` early.
 #[derive(Debug)]
-struct Stopped;
+pub(super) struct Stopped;
 
 impl std::fmt::Display for Stopped {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1302,7 +1303,7 @@ fn run<M: Scan>(src: Source, threads: usize, want: Want, mut m: M) -> Result<()>
 /// A stream in CHUNK reads (`first` already made, then `src`): `work`
 /// summarises each chunk on a worker (`ls`: whether it starts a line), and
 /// `consume` takes the summaries in order, with their chunks.
-fn streamed<S, O, N, W, C>(
+pub(super) fn streamed<S, O, N, W, C>(
     first: Vec<u8>,
     mut src: Option<Box<dyn Read + Send>>,
     threads: usize,
@@ -1364,7 +1365,7 @@ fn read_chunk(r: &mut dyn Read, v: &mut Vec<u8>, size: usize) -> io::Result<()> 
 /// A memory-mapped plain file from byte `from`, in CHUNK pieces, as for
 /// `streamed`. Pages are handed back to the kernel once scanned, so memory
 /// stays small.
-fn mapped<S, O, N, W, C>(
+pub(super) fn mapped<S, O, N, W, C>(
     map: &memmap2::Mmap,
     from: usize,
     threads: usize,

@@ -1,5 +1,5 @@
 //! The library as a user calls it: regions, why an index can't be used,
-//! `threads = 0`, BGZF levels, IDs on every record type.
+//! `threads = 0`, BGZF levels, IDs on every record type, FASTA in pieces.
 
 use mmft::io::fai;
 use mmft::{Indexed, Out, Want};
@@ -279,4 +279,97 @@ fn bgzf_levels() {
     out.fasta(b"chr1", &seq, 60).unwrap();
     out.finish().unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), l6);
+}
+
+#[test]
+fn fasta_pieces_on_every_kind_of_input() {
+    // ~13 MB: a single-line chromosome, a wrapped CRLF one, many short
+    // records; so several 4 MiB chunks and BGZF jobs, cut anywhere
+    let d = Dir::new("pieces");
+    let mut x = 7u64;
+    let mut base = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b"ACGTNacgt"[(x % 9) as usize]
+    };
+    let mut fa = Vec::new();
+    fa.extend(b">chr1 one line\n");
+    fa.extend((0..5_000_000).map(|_| base()));
+    fa.extend(b"\n>chr2 wrapped, CRLF\r\n");
+    for _ in 0..50_000 {
+        fa.extend((0..60).map(|_| base()));
+        fa.extend(b"\r\n");
+    }
+    for i in 0..20_000 {
+        fa.extend(format!(">ctg{i}\n").bytes());
+        for _ in 0..(i % 7) {
+            fa.extend((0..37).map(|_| base()));
+            fa.push(b'\n');
+        }
+    }
+    let plain = d.0.join("g.fa");
+    std::fs::write(&plain, &fa).unwrap();
+    let mut want = Vec::new();
+    let mut r = mmft::open(&plain).unwrap();
+    while let Some(rec) = r.next().unwrap() {
+        want.push((rec.head.to_vec(), rec.raw.to_vec()));
+    }
+    assert_eq!(want.len(), 20_002);
+
+    let gz = d.0.join("g.gz");
+    let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    w.write_all(&fa).unwrap();
+    std::fs::write(&gz, w.finish().unwrap()).unwrap();
+    let bgz = d.0.join("g.fa.gz");
+    let mut out = Out::open(&bgz, 4).unwrap();
+    out.write_all(&fa).unwrap();
+    out.finish().unwrap();
+
+    let read = |mut r: mmft::Reader, threads: usize| {
+        let mut got: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut outputs = 0;
+        mmft::fasta_pieces(
+            &mut r,
+            threads,
+            || (),
+            Vec::new,
+            |_, o: &mut Vec<(Option<Vec<u8>>, Vec<u8>)>, p| {
+                o.push((p.head.map(<[u8]>::to_vec), p.raw.to_vec()))
+            },
+            |o| {
+                outputs += 1;
+                for (h, raw) in o {
+                    match h {
+                        Some(h) => got.push((h, raw)),
+                        None => got.last_mut().unwrap().1.extend(raw),
+                    }
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        (got, outputs)
+    };
+    for threads in [1, 4] {
+        for (name, r) in [
+            ("plain", mmft::open(&plain).unwrap()),
+            ("gzip", mmft::open(&gz).unwrap()),
+            ("BGZF", mmft::open(&bgz).unwrap()),
+            (
+                "stream",
+                mmft::Reader::new(std::io::Cursor::new(fa.clone())),
+            ),
+        ] {
+            let (got, outputs) = read(r, threads);
+            assert!(got == want, "{name}, {threads} threads");
+            assert!(outputs > 4, "{name}: {outputs} outputs");
+        }
+    }
+    // after reading some records first, the rest
+    let mut r = mmft::open(&bgz).unwrap();
+    r.next().unwrap();
+    r.next().unwrap();
+    let (got, _) = read(r, 4);
+    assert!(got == want[2..]);
 }

@@ -125,6 +125,41 @@
 //! the sequential reader gives. [`qual`] has the quality summaries
 //! (`qual::mean` is the mean quality `mmft seq -Q` filters on).
 //!
+//! # FASTA records on every core
+//!
+//! A FASTA record can be a whole chromosome, so [`fasta_pieces`] hands
+//! records to the workers in [`Piece`]s instead. The input is cut into
+//! chunks of about 4 MiB at any byte, and each worker gets the pieces of
+//! the records in its chunk; a short record comes whole, as one piece. A
+//! record's first piece has its header, its last has `last` set, and the
+//! pieces' raw bytes, joined, are the record's [`Record::raw`]. Here, each
+//! record's G+C count, with the pieces' counts added up in order:
+//!
+//! ```no_run
+//! let mut r = mmft::open("genome.fa.gz")?;
+//! let mut gc: Vec<(Vec<u8>, usize)> = Vec::new();
+//! mmft::fasta_pieces(
+//!     &mut r,
+//!     0,
+//!     || (),    // per-worker state
+//!     Vec::new, // a chunk's output: per piece, the ID if a record starts, and G+C
+//!     |_, out: &mut Vec<(Option<Vec<u8>>, usize)>, p: &mmft::Piece| {
+//!         let n = p.raw.iter().filter(|&&b| b == b'G' || b == b'C').count();
+//!         out.push((p.id().map(<[u8]>::to_vec), n));
+//!     },
+//!     |out| {
+//!         for (id, n) in out {
+//!             match id {
+//!                 Some(id) => gc.push((id, n)),            // a new record
+//!                 None => gc.last_mut().unwrap().1 += n, // more of the last
+//!             }
+//!         }
+//!         Ok(true)
+//!     },
+//! )?;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
 //! # Random access
 //!
 //! [`Indexed`] opens a FASTA with a fresh `.fai` (plus `.gzi` for BGZF;
@@ -212,6 +247,7 @@ pub use dust::Dust;
 pub use io::fai::{Entry, Fetcher, Indexed};
 pub use io::fasta::{desc_of, id_of, Format, ParseError, ParseErrorKind, Reader, Record};
 pub use io::output::{Out, Wrapping};
+pub use io::pieces::{fasta_pieces, Piece};
 pub use io::scan::{fastq_map, fastq_records, records as scan, FqRec, RecInfo, Want};
 pub use seq::Comp;
 pub use util::default_threads;
