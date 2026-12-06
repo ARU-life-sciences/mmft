@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (Afrocirsium)
 
 The `mmft` command's output is unchanged. The library has breaking changes,
 each one so that a mistake is a compile error rather than a wrong answer,

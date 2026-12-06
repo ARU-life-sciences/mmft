@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! mmft = { version = "0.6", default-features = false }
+//! mmft = { version = "0.7", default-features = false }
 //! ```
 //!
 //! Every reader takes FASTA, 4-line FASTQ or GenBank/EMBL (read as FASTA),
