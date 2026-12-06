@@ -2,7 +2,7 @@
 //! reverse complement and IUPAC motif search.
 //!
 //! They take raw sequence (multi-line FASTA's line breaks and all) where
-//! that makes sense, so a [`crate::Record::seq`] can go straight in. Only
+//! that makes sense, so a [`crate::Record::raw`] can go straight in. Only
 //! printable, non-space bytes are bases ([`is_base`], as htslib reads
 //! FASTA): line breaks, and spaces or tabs in a sequence line, are not.
 //!
@@ -185,14 +185,6 @@ unsafe fn lanes_sum(acc: std::arch::x86_64::__m256i) -> usize {
         + _mm256_extract_epi64::<1>(t)
         + _mm256_extract_epi64::<2>(t)
         + _mm256_extract_epi64::<3>(t)) as usize
-}
-
-/// The old name of [`count_non_bases`], which it is: it counts spaces and
-/// tabs too, not only `\n` and `\r`.
-#[doc(hidden)]
-#[inline]
-pub fn count_newlines(s: &[u8]) -> usize {
-    count_non_bases(s)
 }
 
 /// Base composition counts, from [`composition`]. Letters are counted in
@@ -448,14 +440,6 @@ unsafe fn line_ends_avx2<F: FnMut(usize, usize)>(s: &[u8], mut f: F) -> usize {
 #[inline]
 pub fn strip_non_bases(src: &[u8], out: &mut Vec<u8>) {
     strip_into::<false>(src, out)
-}
-
-/// The old name of [`strip_non_bases`], which it is: it drops spaces and
-/// tabs too, not only `\n` and `\r`.
-#[doc(hidden)]
-#[inline]
-pub fn strip_newlines(src: &[u8], out: &mut Vec<u8>) {
-    strip_non_bases(src, out)
 }
 
 /// Like [`strip_non_bases`], but each base is replaced by its class bit for

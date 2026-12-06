@@ -134,7 +134,7 @@ pub fn contigs(ctx: &Ctx, a: &ContigsArgs) -> Result<()> {
             ..Want::default()
         };
         ctx.each_path(&a.input.files, |_, path| {
-            scan::records(path, ctx.threads, want, |r| {
+            scan::records(crate::util::dash(path), ctx.threads, want, |r| {
                 let id = id_of(r.head);
                 for (s, e) in contig_spans(r.runs.iter().copied(), r.len, gap, min) {
                     out.put(id)?;
@@ -300,7 +300,7 @@ where
                 while bases < BUDGET {
                     if cur.is_none() {
                         let Some(rec) = r.next()? else { break };
-                        let width = w.for_raw(rec.seq);
+                        let width = w.for_raw(rec.raw);
                         let mut seq = seqs.get();
                         rec.clean_seq(&mut seq);
                         let it = spans(&seq);

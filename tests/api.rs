@@ -177,7 +177,7 @@ fn zero_threads_means_the_default() {
     assert!(mmft::default_threads() >= 1);
     let d = Dir::new("threads");
     let gz = d.0.join("g.fa.gz");
-    let mut out = Out::open(Some(&gz), 0).unwrap();
+    let mut out = Out::open(&gz, 0).unwrap();
     for i in 0..300 {
         out.fasta(
             format!("s{i} d").as_bytes(),
@@ -189,7 +189,7 @@ fn zero_threads_means_the_default() {
     out.finish().unwrap();
 
     let mut lens = Vec::new();
-    mmft::scan(Some(&gz), 0, Want::default(), |r| {
+    mmft::scan(&gz, 0, Want::default(), |r| {
         lens.push((r.id().to_vec(), r.desc().map(<[u8]>::to_vec), r.len));
         Ok(())
     })
@@ -253,7 +253,7 @@ fn bgzf_levels() {
         .collect();
     let size = |level: i32| {
         let p = d.0.join(format!("l{level}.fa.gz"));
-        let mut out = Out::open_with_level(Some(&p), 2, level).unwrap();
+        let mut out = Out::open_with_level(&p, 2, level).unwrap();
         out.fasta(b"chr1", &seq, 60).unwrap();
         out.finish().unwrap();
         let mut r = mmft::open(&p).unwrap();
@@ -275,7 +275,7 @@ fn bgzf_levels() {
     assert_eq!(l99, l6, "an unknown level is 6");
     // and Out::open is level 6
     let p = d.0.join("default.fa.gz");
-    let mut out = Out::open(Some(&p), 2).unwrap();
+    let mut out = Out::open(&p, 2).unwrap();
     out.fasta(b"chr1", &seq, 60).unwrap();
     out.finish().unwrap();
     assert_eq!(std::fs::read(&p).unwrap(), l6);

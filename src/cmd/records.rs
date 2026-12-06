@@ -299,7 +299,7 @@ pub struct RotateArgs {
 
 /// Writes `rec` unchanged (raw lines, or FASTQ), or rewrapped if a width was given.
 fn write_rec(out: &mut Out, rec: &Record, w: &mut Width, buf: &mut Vec<u8>) -> std::io::Result<()> {
-    write_record(out, rec.head, rec.seq, rec.qual, w, buf)
+    write_record(out, rec.head, rec.raw, rec.qual, w, buf)
 }
 
 fn read_ids(path: &Path) -> Result<HashSet<Vec<u8>>> {
@@ -653,8 +653,8 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
         if !transform && !w.is_fixed() {
             // records copied through as they are
             while let Some(rec) = r.next()? {
-                if passes(rec.seq, rec.seq_len()) {
-                    out.fasta_raw(&head_of(rec.head), rec.seq)?;
+                if passes(rec.raw, rec.seq_len()) {
+                    out.fasta_raw(&head_of(rec.head), rec.raw)?;
                 }
             }
             return Ok(());
@@ -672,7 +672,7 @@ pub fn seq(ctx: &Ctx, a: &SeqArgs) -> Result<()> {
             r,
             ctx.threads,
             plan,
-            |rec| passes(rec.seq, rec.seq_len()).then(|| (head_of(rec.head), w.for_raw(rec.seq))),
+            |rec| passes(rec.raw, rec.seq_len()).then(|| (head_of(rec.head), w.for_raw(rec.raw))),
             || (Vec::new(), Vec::new()),
             |(buf, o): &mut (Vec<u8>, Vec<u8>), v| {
                 // cache-sized pieces: strip, transform, collect
@@ -818,7 +818,7 @@ pub fn translate(ctx: &Ctx, a: &TranslateArgs, default_frames: &str) -> Result<(
             r,
             ctx.threads,
             plan,
-            |rec| Some((rec.head.to_vec(), w.for_raw(rec.seq))),
+            |rec| Some((rec.head.to_vec(), w.for_raw(rec.raw))),
             || (Vec::new(), Vec::new()),
             |(fwd, rc): &mut (Vec<u8>, Vec<u8>), v| {
                 let p = v.piece;
@@ -1021,13 +1021,13 @@ pub fn rename(ctx: &Ctx, a: &RenameArgs) -> Result<()> {
                     id.push(b' ');
                     id.extend_from_slice(d);
                 }
-                out.fastq(&id, rec.seq, q)?;
+                out.fastq(&id, rec.raw, q)?;
                 continue;
             }
             out.header(&id, desc)?;
-            if !rec.seq.is_empty() {
-                out.put(rec.seq)?;
-                if rec.seq.last() != Some(&b'\n') {
+            if !rec.raw.is_empty() {
+                out.put(rec.raw)?;
+                if rec.raw.last() != Some(&b'\n') {
                     out.byte(b'\n')?;
                 }
             }
@@ -1092,7 +1092,7 @@ pub fn min(ctx: &Ctx, a: &WrapFiles) -> Result<()> {
     let mut buf = Vec::new();
     ctx.each_input(&a.input.files, |_, _, r| {
         while let Some(rec) = r.next()? {
-            let width = w.for_raw(rec.seq);
+            let width = w.for_raw(rec.raw);
             rec.clean_seq(&mut buf);
             let m = min_rotation(&buf);
             out.fasta(rec.head, &m, width)?;
@@ -1191,7 +1191,7 @@ pub fn rotate(ctx: &Ctx, a: &RotateArgs) -> Result<()> {
     ctx.each_input(&a.input.files, |_, _, r| {
         while let Some(rec) = r.next()? {
             n += 1;
-            let width = w.for_raw(rec.seq);
+            let width = w.for_raw(rec.raw);
             rec.clean_seq(&mut buf);
             let len = buf.len();
             // the new first base (0-based, old coordinates) and strand
@@ -1220,7 +1220,7 @@ pub fn rotate(ctx: &Ctx, a: &RotateArgs) -> Result<()> {
                 }
             } else {
                 cls.clear();
-                seq::strip_classify(rec.seq, &mut cls);
+                seq::strip_classify(rec.raw, &mut cls);
                 // on '-', the motif's first base is the complement of the
                 // last base it covers
                 first_match(&mut cls, &pats).map(|(i, k)| match k {

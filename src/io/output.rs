@@ -6,15 +6,15 @@
 //! # let dir = std::env::temp_dir().join(format!("mmft-doc-out-{}", std::process::id()));
 //! # std::fs::create_dir_all(&dir)?;
 //! let fa = dir.join("out.fa.gz");
-//! let mut out = Out::open(Some(&fa), 4)?; // BGZF, on 4 threads
+//! let mut out = Out::open(&fa, 4)?; // BGZF, on 4 threads
 //! out.fasta(b"chr1 renamed", b"ACGTACGTAC", 4)?; // 4 bases per line
 //! out.finish()?;
 //! let mut r = mmft::open(&fa)?;
-//! assert_eq!(r.next()?.unwrap().seq, b"ACGT\nACGT\nAC\n");
+//! assert_eq!(r.next()?.unwrap().raw, b"ACGT\nACGT\nAC\n");
 //!
 //! // a table
 //! let tsv = dir.join("gc.tsv");
-//! let mut out = Out::open(Some(&tsv), 1)?;
+//! let mut out = Out::open(&tsv, 1)?;
 //! out.put(b"chr1\t")?;
 //! out.num(10u64)?;
 //! out.byte(b'\t')?;
@@ -129,7 +129,8 @@ fn raw_stdout() -> Box<dyn Write> {
 }
 
 /// Whether [`Out::open`] writes `p` as BGZF (it ends `.gz`, `.bgz` or `.bgzf`).
-pub fn is_compressed_name(p: &Path) -> bool {
+pub fn is_compressed_name(p: impl AsRef<Path>) -> bool {
+    let p = p.as_ref();
     matches!(
         p.extension().and_then(|e| e.to_str()),
         Some("gz") | Some("bgz") | Some("bgzf")
@@ -137,12 +138,13 @@ pub fn is_compressed_name(p: &Path) -> bool {
 }
 
 impl Out {
-    /// Writes to `path`, or stdout for `None` or `-`. Names ending `.gz`,
+    /// Writes to `path`, or stdout for `-`. Names ending `.gz`,
     /// `.bgz` or `.bgzf` are BGZF-compressed on `threads` threads (0 for
     /// [`crate::default_threads`]), at libdeflate level 6 (stdout never
     /// is compressed); [`Out::open_with_level`] sets the level.
-    pub fn open(path: Option<&Path>, threads: usize) -> Result<Out> {
-        Self::open_with_level(path, threads, 6)
+    pub fn open(path: impl AsRef<Path>, threads: usize) -> Result<Out> {
+        let path = crate::util::not_dash(path.as_ref());
+        Self::open_with_level(crate::util::dash(path), threads, 6)
     }
 
     /// [`Out::open`] with BGZF at libdeflate `level`: 1 (fastest) to 12
@@ -151,12 +153,13 @@ impl Out {
     ///
     /// ```no_run
     /// // a big file to be read once: fast compression is plenty
-    /// let mut out = mmft::Out::open_with_level(Some("tmp.fa.gz".as_ref()), 0, 1)?;
+    /// let mut out = mmft::Out::open_with_level("tmp.fa.gz", 0, 1)?;
     /// out.fasta(b"chr1", b"ACGT", 60)?;
     /// out.finish()?;
     /// # Ok::<(), anyhow::Error>(())
     /// ```
-    pub fn open_with_level(path: Option<&Path>, threads: usize, level: i32) -> Result<Out> {
+    pub fn open_with_level(path: impl AsRef<Path>, threads: usize, level: i32) -> Result<Out> {
+        let path = crate::util::not_dash(path.as_ref());
         let sink = match path {
             None => Sink::Plain(raw_stdout()),
             Some(p) if p.as_os_str() == "-" => Sink::Plain(raw_stdout()),
@@ -305,7 +308,7 @@ impl Out {
     /// # let path = dir.join("wrapped.fa");
     /// let fa = b">a\nACGTA\nCG\n>b\nTT\n".to_vec();
     /// let mut r = mmft::Reader::new(std::io::Cursor::new(fa));
-    /// let mut out = Out::open(Some(&path), 1)?;
+    /// let mut out = Out::open(&path, 1)?;
     /// let (mut head, mut bases) = (Vec::new(), Vec::new());
     /// while let Some(fmt) = r.next_header(&mut head)? {
     ///     out.header_line(&head)?;

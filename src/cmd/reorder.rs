@@ -146,7 +146,7 @@ impl Owned {
         self.head.clear();
         self.head.extend_from_slice(r.head);
         self.seq.clear();
-        self.seq.extend_from_slice(r.seq);
+        self.seq.extend_from_slice(r.raw);
         match (r.qual, &mut self.qual) {
             (Some(q), Some(v)) => {
                 v.clear();
@@ -159,7 +159,7 @@ impl Owned {
 
 /// Writes a record as read (FASTQ stays FASTQ), rewrapped if `-w` was given.
 fn write_owned(out: &mut Out, rec: &Record, w: &Width) -> std::io::Result<()> {
-    write_record(out, rec.head, rec.seq, rec.qual, w, &mut Vec::new())
+    write_record(out, rec.head, rec.raw, rec.qual, w, &mut Vec::new())
 }
 
 /// The reads of a FASTQ chunk, written out, and where each ends in that
@@ -627,7 +627,7 @@ pub fn sort(ctx: &Ctx, a: &SortArgs) -> Result<()> {
                     recs.push(Pos {
                         store: k,
                         head: put(&mut data, rec.head),
-                        seq: put(&mut data, rec.seq),
+                        seq: put(&mut data, rec.raw),
                         qual: rec.qual.map(|q| put(&mut data, q)),
                         bases: rec.seq_len() as u64,
                     });
@@ -755,7 +755,7 @@ pub fn dedup(ctx: &Ctx, a: &DedupArgs) -> Result<()> {
             )?;
         }
         while let Some(rec) = r.next()? {
-            if seen.insert(key(&mut buf, rec.head, rec.seq)) {
+            if seen.insert(key(&mut buf, rec.head, rec.raw)) {
                 write_owned(&mut out, &rec, &w)?;
             } else {
                 dropped += 1;
@@ -826,7 +826,7 @@ pub fn merge(ctx: &Ctx, a: &MergeArgs) -> Result<()> {
             }
             let mut n = 0u64;
             let mut err = Ok(());
-            seq::for_each_piece(rec.seq, |p| {
+            seq::for_each_piece(rec.raw, |p| {
                 n += p.len() as u64;
                 if err.is_ok() {
                     err = lw.put(&mut out, p);
@@ -945,7 +945,7 @@ pub fn split(ctx: &Ctx, a: &SplitArgs) -> Result<()> {
                 } else {
                     format!("{st}_chunk_{chunk}.{ext}")
                 };
-                cur = Some(Out::open(Some(&a.dir.join(name)), ctx.threads)?);
+                cur = Some(Out::open(a.dir.join(name), ctx.threads)?);
                 files += 1;
             }
             write_owned(cur.as_mut().unwrap(), &rec, &w)?;

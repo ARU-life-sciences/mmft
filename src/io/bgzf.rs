@@ -695,7 +695,8 @@ where
 /// offset), as [`read_gzi`] gives them and [`RandomReader`] takes them.
 /// Only headers are parsed; nothing is inflated, so this is fast even
 /// without a `.gzi`.
-pub fn scan_blocks(path: &Path) -> io::Result<Vec<(u64, u64)>> {
+pub fn scan_blocks(path: impl AsRef<Path>) -> io::Result<Vec<(u64, u64)>> {
+    let path = path.as_ref();
     let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut out = Vec::new();
     let (mut coff, mut uoff) = (0u64, 0u64);
@@ -740,7 +741,8 @@ pub fn write_gzi<W: Write>(w: &mut W, blocks: &[(u64, u64)]) -> io::Result<()> {
 
 /// Reads a `.gzi` (from `bgzip -r`, `samtools faidx` or [`write_gzi`]) as
 /// the block list [`RandomReader`] takes, first block included.
-pub fn read_gzi(path: &Path) -> io::Result<Vec<(u64, u64)>> {
+pub fn read_gzi(path: impl AsRef<Path>) -> io::Result<Vec<(u64, u64)>> {
+    let path = path.as_ref();
     let mut raw = Vec::new();
     File::open(path)?.read_to_end(&mut raw)?;
     if raw.len() < 8 {
@@ -814,7 +816,8 @@ impl RandomReader {
     /// [`scan_blocks`]; shared, so several readers can use one), to read by
     /// uncompressed offset ([`RandomReader::read_at`]), and by virtual
     /// offset too.
-    pub fn open(path: &Path, gzi: Arc<Vec<(u64, u64)>>) -> io::Result<Self> {
+    pub fn open(path: impl AsRef<Path>, gzi: Arc<Vec<(u64, u64)>>) -> io::Result<Self> {
+        let path = path.as_ref();
         Ok(RandomReader {
             file: BufReader::with_capacity(1 << 16, File::open(path)?),
             gzi,

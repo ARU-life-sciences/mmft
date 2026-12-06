@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+The `mmft` command's output is unchanged. The library has breaking changes,
+each one so that a mistake is a compile error rather than a wrong answer,
+or so that later additions needn't break anything:
+
+- Every path argument takes anything path-like (`"genome.fa"`, a `&Path`, a
+  `PathBuf`), and `-` is stdin (stdout for `Out`). `mmft::scan`,
+  `Out::open`, `io::input::open` and `io::input::open_reader` took an
+  `Option<&Path>` with `None` for stdin: write `mmft::scan("genome.fa", …)`
+  for `mmft::scan(Some("genome.fa".as_ref()), …)`, and `"-"` for `None`.
+  The functions that took a `&Path` (`Indexed::open`, `fai::build`,
+  `bgzf::scan_blocks`, …) take any path too; callers passing a `&Path` or
+  `&PathBuf` need no change.
+- `Record::seq` is now `Record::raw`. It is the sequence's bytes as they are
+  in the file, line breaks and all, so `rec.seq.len()` read naturally and
+  gave the wrong length for multi-line FASTA. Use `rec.seq_len()` for the
+  length, `rec.bases()` for the bases, and `rec.raw` where the raw bytes
+  are meant. `FqRec::seq`, always one line, keeps its name.
+- `Record`, `FqRec`, `RecInfo`, `Format` and `io::flat::Kind` are
+  `#[non_exhaustive]`, so fields and formats can be added in a minor
+  release. A `match` on `Format` needs a `_` arm.
+- The hidden old names `seq::strip_newlines` and `seq::count_newlines` are
+  gone: use `seq::strip_non_bases` and `seq::count_non_bases`.
+
+New in the library:
+
+- `io::bgzf::RandomReader::open_unindexed` and `read_virtual(beg, end)` read
+  the chunks a tabix or CSI index gives by virtual offset, with no block
+  list (`bgzf::virtual_offset` and `split_virtual` do the arithmetic).
+  Every chunk of htslib's own `.tbi` files reads back exactly (`tests/tabix.rs`).
+- `Indexed::require` opens an indexed FASTA or says why it can't (no
+  `.fai`, an older one, plain gzip, zstd, GenBank) and what to do.
+- `Indexed::region("chr1:1,001-2,000")` and `Fetcher::fetch_region` take
+  regions as samtools writes them, through the same parser as `extract`.
+- `id()` and `desc()` on `FqRec` and `RecInfo`, as on `Record`.
+- Every `threads` argument takes 0 for `default_threads`, now re-exported
+  at the top with `Wrapping`.
+- `Out::open_with_level` sets the BGZF compression level.
+
+Fixes:
+
+- FASTQ lines are their bytes less a `\r` ending them on every path. The
+  parallel parse (`fastq_records`, `fastq_map`, `scan`, the commands on
+  several threads) and the streaming reader dropped every `\r`, so a
+  record with `AC\rGT` over `IIII` was read there and refused by
+  `Reader::next`, and could reach `fastq_records` with a quality line
+  shorter than its sequence. `scan`'s FASTQ lengths now count every byte
+  of the sequence line, as the reader does, spaces included.
+- gzip from stdin, and plain gzip members inside BGZF files, are decoded
+  with zlib-rs's CPU-specific code again (flate2's `runtime_detection`
+  feature): `mmft stats - < genome.fa.gz` took 1.13 s instead of 1.55 s on
+  a 182 MB file. gzip files opened by name use mmft's own decoder, as
+  before.
+
 ## 0.6.2 (2026-12-01)
 
 - Spaces and tabs in FASTA sequence lines were counted as bases. They no

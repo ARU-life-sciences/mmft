@@ -407,8 +407,8 @@ pub fn telomere(ctx: &Ctx, a: &TelomereArgs) -> Result<()> {
     let (mut h, mut t) = (Vec::new(), Vec::new());
     ctx.each_input(&a.input.files, |lab, _, r| {
         while let Some(rec) = r.next()? {
-            head_bases(rec.seq, a.window, &mut h);
-            tail_bases(rec.seq, a.window, &mut t);
+            head_bases(rec.raw, a.window, &mut h);
+            tail_bases(rec.raw, a.window, &mut t);
             h.make_ascii_uppercase();
             t.make_ascii_uppercase();
             out.put(lab.as_bytes())?;

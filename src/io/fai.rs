@@ -70,14 +70,16 @@ impl Fai {
 }
 
 /// Where the `.fai` of `fasta` lives: `fasta` + `.fai`, as for samtools.
-pub fn fai_path(fasta: &Path) -> PathBuf {
+pub fn fai_path(fasta: impl AsRef<Path>) -> PathBuf {
+    let fasta = fasta.as_ref();
     let mut s = fasta.as_os_str().to_owned();
     s.push(".fai");
     PathBuf::from(s)
 }
 
 /// Where the `.gzi` of a BGZF `fasta` lives: `fasta` + `.gzi`.
-pub fn gzi_path(fasta: &Path) -> PathBuf {
+pub fn gzi_path(fasta: impl AsRef<Path>) -> PathBuf {
+    let fasta = fasta.as_ref();
     let mut s = fasta.as_os_str().to_owned();
     s.push(".gzi");
     PathBuf::from(s)
@@ -95,7 +97,8 @@ fn fresh(fasta: &Path, index: &Path) -> bool {
 }
 
 /// Reads a `.fai` (five columns). A FASTQ index (six) is an error.
-pub fn read_fai(path: &Path) -> Result<Fai> {
+pub fn read_fai(path: impl AsRef<Path>) -> Result<Fai> {
+    let path = path.as_ref();
     let f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mut entries = Vec::new();
     let mut by_name = HashMap::new();
@@ -159,7 +162,8 @@ fn fai_state(fasta: &Path) -> Result<FaiState> {
 
 /// The `.fai` for `fasta`, if present and not older than it. An older one
 /// is ignored with a warning on stderr; a FASTQ index gives None.
-pub fn load_if_fresh(fasta: &Path) -> Result<Option<Fai>> {
+pub fn load_if_fresh(fasta: impl AsRef<Path>) -> Result<Option<Fai>> {
+    let fasta = fasta.as_ref();
     match fai_state(fasta)? {
         FaiState::Fresh(fai) => Ok(Some(fai)),
         FaiState::Stale => {
@@ -282,7 +286,8 @@ impl Indexed {
     /// for plain gzip, zstd or GenBank/EMBL, which can't be indexed
     /// ([`Indexed::require`] says which instead). BGZF uses its `.gzi` if
     /// fresh, or else lists the blocks itself (fast; nothing is inflated).
-    pub fn open(fasta: &Path) -> Result<Option<Indexed>> {
+    pub fn open(fasta: impl AsRef<Path>) -> Result<Option<Indexed>> {
+        let fasta = fasta.as_ref();
         let comp = input::file_compression(fasta)?;
         if matches!(comp, Compression::Gzip | Compression::Zstd) {
             return Ok(None);
@@ -352,7 +357,8 @@ impl Indexed {
     /// leaves none behind. None for plain gzip, zstd and GenBank/EMBL, and
     /// for a file samtools couldn't index either (lines of uneven length,
     /// repeated names), which must be read through instead.
-    pub fn open_or_build(fasta: &Path, threads: usize) -> Result<Option<Indexed>> {
+    pub fn open_or_build(fasta: impl AsRef<Path>, threads: usize) -> Result<Option<Indexed>> {
+        let fasta = fasta.as_ref();
         if let Some(ix) = Self::open(fasta)? {
             return Ok(Some(ix));
         }
@@ -632,7 +638,8 @@ impl Lines {
 /// with [`write_fai`]. As for samtools, a record whose lines differ in
 /// length (other than its last) and a repeated name are errors, and empty
 /// sequences are left out.
-pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
+pub fn build(fasta: impl AsRef<Path>, threads: usize) -> Result<Vec<Entry>> {
+    let fasta = fasta.as_ref();
     let threads = crate::util::threads_or_default(threads);
     let comp = input::file_compression(fasta)?;
     if matches!(comp, Compression::Gzip | Compression::Zstd) {
@@ -646,7 +653,7 @@ pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
             fasta.display()
         );
     }
-    let mut r = input::open_reader(Some(fasta), threads)?;
+    let mut r = input::open_reader(fasta, threads)?;
     if r.next_header(&mut Vec::new())? == Some(Format::Fastq) {
         bail!("faidx: FASTQ indexes are not supported");
     }
@@ -663,7 +670,7 @@ pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
         lines: true,
         ..Default::default()
     };
-    scan::records(Some(fasta), threads, want, |rec| {
+    scan::records(fasta, threads, want, |rec| {
         let lines = Lines::from_summary(rec.lines);
         let name = id_of(rec.head).to_vec();
         if rec.lines.spaced {

@@ -321,14 +321,14 @@ fn write(ctx: &Ctx, a: &AgpArgs) -> Result<()> {
         ..Want::default()
     };
     ctx.each_path(&a.files, |_, path| {
-        scan::records(path, ctx.threads, want, |r| {
+        scan::records(crate::util::dash(path), ctx.threads, want, |r| {
             write_object(&mut out, crate::io::fasta::id_of(r.head), r.len, r.runs, &g)?;
             Ok(())
         })
     })?;
     out.finish()?;
     if let Some(cf) = &a.contigs {
-        let out = Out::open(Some(cf), ctx.threads)?;
+        let out = Out::open(cf, ctx.threads)?;
         write_pieces(ctx, &a.files, &a.wrap, out, move |seq| {
             component_spans(n_runs(seq), seq.len() as u64, |l| g.is_gap(l)).into_iter()
         })
@@ -692,7 +692,7 @@ fn parse(text: &str) -> (Vec<Object>, Vec<Problem>) {
 }
 
 fn read_agp(path: &Path) -> Result<String> {
-    let (mut r, _) = input::open(Some(path), 1)?;
+    let (mut r, _) = input::open(path, 1)?;
     let mut text = String::new();
     r.read_to_string(&mut text)
         .with_context(|| format!("reading {} (AGP is text)", path.display()))?;
@@ -734,7 +734,7 @@ impl Source {
             while let Some(rec) = r.next()? {
                 if want.contains(rec.id()) {
                     if width == 0 {
-                        width = super::detect_width(rec.seq);
+                        width = super::detect_width(rec.raw);
                     }
                     map.insert(rec.id().to_vec(), rec.bases().into_owned());
                 }

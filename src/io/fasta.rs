@@ -124,6 +124,7 @@ pub(crate) fn parse_error(kind: ParseErrorKind, offset: u64) -> anyhow::Error {
 
 /// The format of an input, from its first record.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum Format {
     /// FASTA (or GenBank/EMBL read as FASTA)
     Fasta,
@@ -153,7 +154,7 @@ enum Store {
 /// let mut r = Reader::new(std::io::Cursor::new(fq));
 /// let rec = r.next()?.unwrap();
 /// assert_eq!((rec.id(), rec.desc()), (&b"r1"[..], Some(&b"lane=1"[..])));
-/// assert_eq!((rec.seq, rec.qual), (&b"ACGT"[..], Some(&b"IIII"[..])));
+/// assert_eq!((rec.raw, rec.qual), (&b"ACGT"[..], Some(&b"IIII"[..])));
 /// assert_eq!(r.format(), Some(mmft::Format::Fastq));
 /// assert_eq!(r.next()?.unwrap().id(), b"r2");
 /// assert!(r.next()?.is_none());
@@ -228,7 +229,7 @@ pub struct Span {
 /// let rec = r.next()?.unwrap();
 /// assert_eq!(rec.head, b"chr1 a test");
 /// assert_eq!((rec.id(), rec.desc()), (&b"chr1"[..], Some(&b"a test"[..])));
-/// assert_eq!(rec.seq, b"ACGT\nAC\n"); // raw, line breaks and all
+/// assert_eq!(rec.raw, b"ACGT\nAC\n"); // line breaks and all
 /// assert_eq!(rec.seq_len(), 6);
 /// assert_eq!(rec.bases(), &b"ACGTAC"[..]); // without them
 /// # Ok::<(), anyhow::Error>(())
@@ -246,21 +247,22 @@ pub struct Span {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Record<'a> {
     /// the header line without its `>` or `@` and line ending
     pub head: &'a [u8],
-    /// the raw sequence: multi-line FASTA keeps its `\n`/`\r` bytes, and
-    /// any spaces or tabs in its lines, which aren't bases
+    /// the raw sequence bytes: multi-line FASTA keeps its `\n`/`\r` bytes,
+    /// and any spaces or tabs in its lines, which aren't bases
     /// ([`crate::seq::is_base`]); FASTQ's is one line, without its line
-    /// ending. So `seq.len()` is not the length: use [`Record::seq_len`],
-    /// and [`Record::bases`] for the bases
-    pub seq: &'a [u8],
-    /// bytes in `seq` that aren't bases (line breaks, spaces), counted
+    /// ending. So `raw.len()` is not the length: [`Record::seq_len`] counts
+    /// the bases and [`Record::bases`] gives them
+    pub raw: &'a [u8],
+    /// bytes in `raw` that aren't bases (line breaks, spaces), counted
     /// while reading (unless the reader was told not to): use
     /// [`Record::seq_len`]
     #[doc(hidden)]
     pub nl: usize,
-    /// FASTQ: the quality line (then `seq` is one clean line)
+    /// FASTQ: the quality line (then `raw` is one clean line)
     pub qual: Option<&'a [u8]>,
 }
 
@@ -277,22 +279,14 @@ impl<'a> Record<'a> {
         desc_of(self.head)
     }
 
-    /// The raw sequence bytes, as [`Record::seq`] holds them: with a
-    /// multi-line FASTA record's line breaks, so not its length. For the
-    /// bases use [`Record::bases`], and [`Record::seq_len`] to count them.
-    #[inline]
-    pub fn raw(&self) -> &'a [u8] {
-        self.seq
-    }
-
     /// Number of sequence bases: the raw length minus line breaks, and minus
     /// any spaces or tabs in a FASTA sequence (as samtools counts them).
     #[inline]
     pub fn seq_len(&self) -> usize {
         if self.nl == UNCOUNTED {
-            return self.seq.len() - seq::count_non_bases(self.seq);
+            return self.raw.len() - seq::count_non_bases(self.raw);
         }
-        self.seq.len() - self.nl
+        self.raw.len() - self.nl
     }
 
     /// The sequence's bases, without line breaks or spaces: lent as they
@@ -301,9 +295,9 @@ impl<'a> Record<'a> {
     #[inline]
     pub fn bases(&self) -> Cow<'a, [u8]> {
         if self.qual.is_some() {
-            return Cow::Borrowed(self.seq);
+            return Cow::Borrowed(self.raw);
         }
-        let mut t = self.seq;
+        let mut t = self.raw;
         while let [rest @ .., b] = t {
             if seq::is_base(*b) {
                 break;
@@ -312,7 +306,7 @@ impl<'a> Record<'a> {
         }
         let inner = match self.nl {
             UNCOUNTED => seq::find_non_base(t).is_some(),
-            n => n > self.seq.len() - t.len(),
+            n => n > self.raw.len() - t.len(),
         };
         if !inner {
             return Cow::Borrowed(t);
@@ -328,9 +322,9 @@ impl<'a> Record<'a> {
     pub fn clean_seq(&self, out: &mut Vec<u8>) {
         out.clear();
         if self.qual.is_some() {
-            out.extend_from_slice(self.seq);
+            out.extend_from_slice(self.raw);
         } else {
-            seq::strip_non_bases(self.seq, out);
+            seq::strip_non_bases(self.raw, out);
         }
     }
 }
@@ -596,7 +590,7 @@ impl Reader {
         let d = self.data();
         Record {
             head: &d[sp.head.clone()],
-            seq: &d[sp.seq.clone()],
+            raw: &d[sp.seq.clone()],
             nl: sp.nl,
             qual: sp.qual.clone().map(|q| &d[q]),
         }

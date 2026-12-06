@@ -339,7 +339,7 @@ where
                 let a = b.data.len();
                 b.data.extend_from_slice(rec.head);
                 let s = b.data.len();
-                b.data.extend_from_slice(rec.seq);
+                b.data.extend_from_slice(rec.raw);
                 let q = b.data.len();
                 b.data.extend_from_slice(rec.qual.unwrap_or_default());
                 b.recs.push([a, s, q, b.data.len()]);

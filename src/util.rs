@@ -17,6 +17,17 @@ pub fn default_threads() -> usize {
         .unwrap_or(1)
 }
 
+/// None for `-` (stdin or stdout), else `p`: how every path argument in
+/// this crate reads `-`.
+pub(crate) fn not_dash(p: &std::path::Path) -> Option<&std::path::Path> {
+    (p.as_os_str() != "-").then_some(p)
+}
+
+/// `-` (stdin or stdout) for None.
+pub(crate) fn dash(p: Option<&std::path::Path>) -> &std::path::Path {
+    p.unwrap_or(std::path::Path::new("-"))
+}
+
 /// `n` threads, or [`default_threads`] for 0, as every `threads` argument
 /// in this crate takes it.
 pub(crate) fn threads_or_default(n: usize) -> usize {

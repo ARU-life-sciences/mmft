@@ -45,6 +45,7 @@ pub struct Want {
 
 /// One record's summary, for [`records`].
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct RecInfo<'a> {
     /// the header without its `>` or `@`
     pub head: &'a [u8],
@@ -827,6 +828,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Scan for FqMerger<F> {
 
 /// A FASTQ record, for [`fastq_records`].
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct FqRec<'a> {
     /// the header without its `@`
     pub head: &'a [u8],
@@ -1023,7 +1025,7 @@ where
         Rest::Stream(first, src) => streamed(first, src, threads, size, &init, chunk, consume),
         Rest::Bgzf(path) if threads <= 1 => {
             // one thread: inflating on a helper thread overlaps better
-            let (mut src, _) = input::open(Some(&path), 1)?;
+            let (mut src, _) = input::open(&path, 1)?;
             io::copy(&mut (&mut src).take(base), &mut io::sink())?;
             streamed(Vec::new(), Some(src), threads, size, &init, chunk, consume)
         }
@@ -1111,7 +1113,7 @@ where
     )
 }
 
-/// Calls `f` for every record of `path` (`None`/`-` = stdin), in order,
+/// Calls `f` for every record of `path` (`-` = stdin), in order,
 /// scanning on `threads` cores (0 for [`crate::default_threads`]) where
 /// the input allows it: memory-mapped files, BGZF, gzip files and streams
 /// of FASTA or FASTQ (gzip from stdin and zstd are inflated on one thread,
@@ -1127,7 +1129,7 @@ where
 ///
 /// let want = mmft::Want { comp: true, runs: true, ..Default::default() };
 /// let mut rows = Vec::new();
-/// mmft::scan(Some(&fa), 4, want, |r| {
+/// mmft::scan(&fa, 4, want, |r| {
 ///     rows.push((r.id().to_vec(), r.len, r.comp.gc(), r.runs.to_vec()));
 ///     Ok(())
 /// })?;
@@ -1138,17 +1140,22 @@ where
 /// # std::fs::remove_dir_all(&dir)?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
-pub fn records<F>(path: Option<&Path>, threads: usize, want: Want, f: F) -> Result<()>
+pub fn records<F>(path: impl AsRef<Path>, threads: usize, want: Want, f: F) -> Result<()>
 where
     F: FnMut(&RecInfo) -> Result<()>,
 {
+    let path = crate::util::not_dash(path.as_ref());
     let threads = crate::util::threads_or_default(threads);
     let mut f = f;
     match parallel(path, threads, want, &mut f) {
         Err(e) if e.is::<Fallback>() => {}
         r => return r,
     }
-    sequential(input::open_reader(path, threads)?, want, f)
+    sequential(
+        input::open_reader(crate::util::dash(path), threads)?,
+        want,
+        f,
+    )
 }
 
 /// The ordinary reader (odd starts, GenBank/EMBL).
@@ -1161,7 +1168,7 @@ where
         while let Some(sp) = r.next_span()? {
             let rec = r.record(&sp);
             let mut seg = Seg::default();
-            seg.add(rec.seq, want);
+            seg.add(rec.raw, want);
             f(&RecInfo {
                 head: rec.head,
                 len: rec.seq_len() as u64,
@@ -1238,7 +1245,7 @@ where
         }
     }
     // a stream: read the first chunk here, to fall back before starting
-    let (mut src, _) = input::open(path, threads)?;
+    let (mut src, _) = input::open(crate::util::dash(path), threads)?;
     let mut first = Vec::new();
     read_chunk(&mut src, &mut first, CHUNK)?;
     let b = first.first().copied();
@@ -1501,11 +1508,11 @@ mod tests {
         let mut all = Vec::new();
         let mut r = Reader::new(io::Cursor::new(text.clone()));
         while let Some(x) = r.next().unwrap() {
-            all.push((x.head.to_vec(), x.seq.to_vec(), x.qual.unwrap().to_vec()));
+            all.push((x.head.to_vec(), x.raw.to_vec(), x.qual.unwrap().to_vec()));
         }
         for skip in [0, 1, 9_000, 25_000] {
             for threads in [1, 4] {
-                let mut r = input::open_reader(Some(&path), threads).unwrap();
+                let mut r = input::open_reader(&path, threads).unwrap();
                 for _ in 0..skip {
                     r.next().unwrap();
                 }
@@ -1707,7 +1714,7 @@ mod tests {
         let mut r = Reader::new(io::Cursor::new(data.to_vec()));
         let mut got = Vec::new();
         while let Some(rec) = r.next().unwrap() {
-            assert_eq!(rec.seq.len(), rec.qual.unwrap().len());
+            assert_eq!(rec.raw.len(), rec.qual.unwrap().len());
             got.push(rec.seq_len() as u64);
         }
         assert_eq!(got, want, "Reader::next");
@@ -1781,7 +1788,7 @@ mod tests {
         while let Some(rec) = r.next().unwrap() {
             want.push((
                 rec.head.to_vec(),
-                rec.seq.to_vec(),
+                rec.raw.to_vec(),
                 rec.qual.unwrap().to_vec(),
             ));
         }

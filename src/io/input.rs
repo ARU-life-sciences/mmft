@@ -235,12 +235,13 @@ impl Read for GzStream {
 }
 
 /// Compression of a file on disk, from its first bytes.
-pub fn file_compression(path: &Path) -> Result<Compression> {
+pub fn file_compression(path: impl AsRef<Path>) -> Result<Compression> {
+    let path = path.as_ref();
     let mut f = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
     detect(&sniff(&mut f, 18)?)
 }
 
-/// Opens `path` (`None` or `-` = stdin) as a decompressed byte stream,
+/// Opens `path` (`-` = stdin) as a decompressed byte stream,
 /// with the compression found. BGZF is inflated on `threads` threads
 /// ([`super::bgzf::ParReader`]), and so is a plain gzip file (its blocks
 /// found by guessing and checked, so the output is always what one decoder
@@ -249,13 +250,14 @@ pub fn file_compression(path: &Path) -> Result<Compression> {
 /// ```no_run
 /// use std::io::Read;
 ///
-/// let (mut src, comp) = mmft::io::input::open(Some("reads.fq.gz".as_ref()), 4)?;
+/// let (mut src, comp) = mmft::io::input::open("reads.fq.gz", 4)?;
 /// let mut text = Vec::new();
 /// src.read_to_end(&mut text)?;
 /// println!("{comp:?}: {} bytes uncompressed", text.len());
 /// # Ok::<(), anyhow::Error>(())
 /// ```
-pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>, Compression)> {
+pub fn open(path: impl AsRef<Path>, threads: usize) -> Result<(Box<dyn Read + Send>, Compression)> {
+    let path = crate::util::not_dash(path.as_ref());
     let threads = crate::util::threads_or_default(threads);
     let mut raw: Box<dyn Read + Send> = match path {
         None => Box::new(io::stdin()),
@@ -296,13 +298,14 @@ pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>
     Ok((r, comp))
 }
 
-/// Opens `path` (`None`/`-` = stdin) as a [`super::fasta::Reader`], with
+/// Opens `path` (`-` = stdin) as a [`super::fasta::Reader`], with
 /// BGZF inflated on `threads` threads (at most
 /// [`super::bgzf::MAX_READER_THREADS`]). Uncompressed regular files are
 /// memory-mapped, so records are read in place without copying (the file
 /// must not be truncated while it is read). [`crate::open_with_threads`]
 /// is this for a path.
-pub fn open_reader(path: Option<&Path>, threads: usize) -> Result<super::fasta::Reader> {
+pub fn open_reader(path: impl AsRef<Path>, threads: usize) -> Result<super::fasta::Reader> {
+    let path = crate::util::not_dash(path.as_ref());
     let threads = crate::util::threads_or_default(threads);
     use super::fasta::Reader;
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
@@ -318,7 +321,7 @@ pub fn open_reader(path: Option<&Path>, threads: usize) -> Result<super::fasta::
             }
         }
     }
-    let (src, comp) = open(path, threads)?;
+    let (src, comp) = open(crate::util::dash(path), threads)?;
     let mut r = Reader::from_stream(src);
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
         if comp == Compression::Bgzf && std::fs::metadata(p)?.is_file() {
@@ -405,12 +408,12 @@ pub(crate) mod tests {
         let z = e.finish().unwrap();
         let f = TempFile::new("gz", &z);
         for threads in [1, 4] {
-            let (mut r, comp) = open(Some(&f.0), threads).unwrap();
+            let (mut r, comp) = open(&f.0, threads).unwrap();
             assert_eq!(comp, Compression::Gzip);
             let mut got = Vec::new();
             r.read_to_end(&mut got).unwrap();
             assert!(got == fa);
-            let mut rd = open_reader(Some(&f.0), threads).unwrap();
+            let mut rd = open_reader(&f.0, threads).unwrap();
             let mut n = 0;
             while rd.next().unwrap().is_some() {
                 n += 1;
@@ -431,13 +434,13 @@ pub(crate) mod tests {
         assert_eq!(detect(&z).unwrap(), Compression::Zstd);
         assert_eq!(detect(&z[11..]).unwrap(), Compression::Zstd);
         let f = TempFile::new("zst", &z);
-        let (mut r, comp) = open(Some(&f.0), 2).unwrap();
+        let (mut r, comp) = open(&f.0, 2).unwrap();
         assert_eq!(comp, Compression::Zstd);
         let mut got = Vec::new();
         r.read_to_end(&mut got).unwrap();
         assert_eq!(got, [a.clone(), b].concat());
         // records come through the reader too
-        let mut rd = open_reader(Some(&f.0), 2).unwrap();
+        let mut rd = open_reader(&f.0, 2).unwrap();
         let mut n = 0;
         while rd.next().unwrap().is_some() {
             n += 1;
@@ -445,7 +448,7 @@ pub(crate) mod tests {
         assert_eq!(n, 8000);
         // a cut-off frame is an error, not a short read
         let cut = TempFile::new("zstcut", &z[..z.len() - 5]);
-        let (mut r, _) = open(Some(&cut.0), 1).unwrap();
+        let (mut r, _) = open(&cut.0, 1).unwrap();
         assert!(r.read_to_end(&mut Vec::new()).is_err());
     }
 }

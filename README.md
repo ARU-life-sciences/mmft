@@ -310,7 +310,8 @@ summarises every record (length, composition, N runs) on all threads;
 `io::bgzf::RandomReader` reads BGZF by the virtual offsets of a tabix or CSI
 index; `Out` writes FASTA, FASTQ or BGZF; `seq`, `translate` and `Dust` hold
 the sequence kernels. Malformed input is a `ParseError` (what and where)
-inside the `anyhow::Error`. Every `threads` argument takes 0 for the default.
+inside the `anyhow::Error`. Paths can be given as strings, `&Path` or
+`PathBuf`, with `-` for stdin; every `threads` argument takes 0 for the default.
 The library needs none of the command's dependencies (add
 `features = ["zstd"]` to read zstd):
 

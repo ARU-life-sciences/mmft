@@ -48,6 +48,7 @@ use std::sync::Arc;
 
 /// Which flat-file format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Kind {
     /// GenBank (`LOCUS` first)
     GenBank,

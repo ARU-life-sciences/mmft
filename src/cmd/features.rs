@@ -129,7 +129,7 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
         genome: a.genome.as_deref(),
     };
     ctx.each_path(&a.input.files, |label, path| {
-        let (mut src, _) = input::open(path, ctx.threads)?;
+        let (mut src, _) = input::open(crate::util::dash(path), ctx.threads)?;
         // enough of the start to tell GFF3/GTF from GenBank/EMBL
         let mut head = Vec::new();
         src.by_ref().take(1 << 16).read_to_end(&mut head)?;

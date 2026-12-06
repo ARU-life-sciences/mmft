@@ -30,11 +30,11 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn out(&self) -> Result<Out> {
-        Out::open(self.output.as_deref(), self.threads)
+        Out::open(crate::util::dash(self.output.as_deref()), self.threads)
     }
 
     pub fn reader(&self, path: Option<&Path>) -> Result<Reader> {
-        input::open_reader(path, self.threads)
+        input::open_reader(crate::util::dash(path), self.threads)
     }
 
     /// Runs `f` once per input path (`None` = stdin) with its label.

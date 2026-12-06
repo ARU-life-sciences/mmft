@@ -661,7 +661,7 @@ fn run_stream(
 
     if !every.is_empty() {
         while let Some(rec) = r.next()? {
-            let width = w.for_raw(rec.seq);
+            let width = w.for_raw(rec.raw);
             rec.clean_seq(&mut buf);
             let len = buf.len() as u64;
             for q in &every {
@@ -695,7 +695,7 @@ fn run_stream(
         let Some(hits) = want.get(rec.id()) else {
             continue;
         };
-        let width = w.for_raw(rec.seq);
+        let width = w.for_raw(rec.raw);
         rec.clean_seq(&mut buf);
         let len = buf.len() as u64;
         for &(i, whole) in hits {

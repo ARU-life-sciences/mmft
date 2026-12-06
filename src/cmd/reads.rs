@@ -207,7 +207,7 @@ where
     let mut s = init();
     let mut t = Vec::new();
     while let Some(rec) = r.next()? {
-        let width = w.for_raw(rec.seq);
+        let width = w.for_raw(rec.raw);
         let bases = rec.bases();
         let m = Mate {
             head: rec.head,
@@ -271,7 +271,7 @@ where
     let mut s = init();
     let mut t = Vec::new();
     while let Some(rec) = r.next()? {
-        let width = w.for_raw(rec.seq);
+        let width = w.for_raw(rec.raw);
         let bases = rec.bases();
         let m = Mate {
             head: rec.head,
@@ -443,8 +443,8 @@ pub fn interleave(ctx: &Ctx, a: &InterleaveArgs) -> Result<()> {
         if x.qual.is_some() != y.qual.is_some() {
             bail!("{n1} and {n2} are not both FASTQ (or both FASTA)");
         }
-        write_record(&mut out, x.head, x.seq, x.qual, &w, &mut buf)?;
-        write_record(&mut out, y.head, y.seq, y.qual, &w, &mut buf)?;
+        write_record(&mut out, x.head, x.raw, x.qual, &w, &mut buf)?;
+        write_record(&mut out, y.head, y.raw, y.qual, &w, &mut buf)?;
     }
     Ok(out.finish()?)
 }
@@ -476,8 +476,8 @@ pub fn deinterleave(ctx: &Ctx, a: &DeinterleaveArgs) -> Result<()> {
     if ctx.output.is_some() {
         bail!("deinterleave writes to -1 and -2, not -o");
     }
-    let mut o1 = Out::open(Some(&a.out1), ctx.threads)?;
-    let mut o2 = Out::open(Some(&a.out2), ctx.threads)?;
+    let mut o1 = Out::open(&a.out1, ctx.threads)?;
+    let mut o2 = Out::open(&a.out2, ctx.threads)?;
     let mut w = Width::new(&a.wrap, 80);
     ctx.each_input(&a.input.files, |_, _, r| {
         pairs(

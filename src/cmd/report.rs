@@ -98,7 +98,7 @@ where
             }
         }
     }
-    scan::records(path, ctx.threads, Want::default(), |r| {
+    scan::records(crate::util::dash(path), ctx.threads, Want::default(), |r| {
         f(id_of(r.head), r.head, r.len)
     })
 }
@@ -142,12 +142,17 @@ pub fn names(ctx: &Ctx, a: &NamesArgs) -> Result<()> {
             })?;
             continue;
         }
-        scan::records(path.as_deref(), ctx.threads, Want::default(), |r| {
-            label(&mut out, show, &lab)?;
-            out.put(r.head)?;
-            out.byte(b'\n')?;
-            Ok(())
-        })?;
+        scan::records(
+            crate::util::dash(path.as_deref()),
+            ctx.threads,
+            Want::default(),
+            |r| {
+                label(&mut out, show, &lab)?;
+                out.put(r.head)?;
+                out.byte(b'\n')?;
+                Ok(())
+            },
+        )?;
     }
     Ok(out.finish()?)
 }
@@ -270,7 +275,7 @@ fn protein_file(path: Option<&Path>) -> Result<Option<bool>> {
     let Some(p) = path.filter(|p| p.as_os_str() != "-") else {
         return Ok(None);
     };
-    let (src, _) = input::open(Some(p), 1)?;
+    let (src, _) = input::open(p, 1)?;
     let mut b = Vec::new();
     src.take(4 * SNIFF).read_to_end(&mut b)?;
     if b.first() != Some(&b'>') {
@@ -309,7 +314,7 @@ fn compute_stats(ctx: &Ctx, path: Option<&Path>, gap_min: u64) -> Result<Stats> 
         let runs = if protein { &[][..] } else { runs };
         gaps += contigs_of(len, runs, gap_min, &mut contigs);
     };
-    scan::records(path, ctx.threads, want, |r| {
+    scan::records(crate::util::dash(path), ctx.threads, want, |r| {
         lens.push(r.len);
         comp.add(r.comp);
         if let Some(q) = &r.qual {
@@ -455,7 +460,7 @@ pub fn gc(ctx: &Ctx, a: &PerRecordArgs) -> Result<()> {
     let show = a.with_filename || a.input.files.len() > 1;
     let mut out = ctx.out()?;
     ctx.each_path(&a.input.files, |lab, path| {
-        scan::records(path, ctx.threads, COMP, |r| {
+        scan::records(crate::util::dash(path), ctx.threads, COMP, |r| {
             let c = r.comp;
             label(&mut out, show, lab)?;
             out.put(id_of(r.head))?;
@@ -480,7 +485,7 @@ pub fn comp(ctx: &Ctx, a: &PerRecordArgs) -> Result<()> {
     }
     out.put(b"id\tlength\tA\tC\tG\tT\tN\tother\tgc_pct\tmasked_pct\n")?;
     ctx.each_path(&a.input.files, |lab, path| {
-        scan::records(path, ctx.threads, COMP, |r| {
+        scan::records(crate::util::dash(path), ctx.threads, COMP, |r| {
             let (c, len) = (r.comp, r.len);
             label(&mut out, show, lab)?;
             out.put(id_of(r.head))?;
@@ -509,7 +514,7 @@ pub fn gaps(ctx: &Ctx, a: &GapsArgs) -> Result<()> {
     };
     let min = a.min_len.max(1);
     ctx.each_path(&a.input.files, |_, path| {
-        scan::records(path, ctx.threads, want, |r| {
+        scan::records(crate::util::dash(path), ctx.threads, want, |r| {
             let id = id_of(r.head);
             for &(s, e) in r.runs.iter().filter(|(s, e)| e - s >= min) {
                 out.put(id)?;

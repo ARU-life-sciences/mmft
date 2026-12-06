@@ -15,20 +15,21 @@
 //! from a file or `-` for stdin. Errors are `anyhow` errors; malformed
 //! input is a [`ParseError`] inside, with what is wrong and where.
 //!
-//! Two conventions hold throughout. Every `threads` argument takes 0 for
+//! Two conventions hold throughout. Every path argument takes anything
+//! path-like (`"genome.fa"`, a `&Path`, a `PathBuf`), and `-` is stdin
+//! (stdout for [`Out`]). Every `threads` argument takes 0 for
 //! [`default_threads`] (the LSF allocation inside an LSF job, else the
-//! cores, at most 8). [`open`] and [`Indexed::require`] take any path;
-//! the rest take `&Path`, or `Option<&Path>` where `None` is stdin, so a
-//! string needs `.as_ref()`: `Some("genome.fa".as_ref())`.
+//! cores, at most 8).
 //!
 //! # Records in order
 //!
 //! [`open`] gives a [`Reader`]. Plain files are memory-mapped, and a
 //! [`Record`] borrows its header and sequence from the mapping (or the
-//! reader's buffer), so nothing is copied unless you ask. [`Record::seq`]
-//! is the raw sequence with its line breaks, so `rec.seq.len()` is not the
-//! length: [`Record::seq_len`] counts the bases and [`Record::bases`] gives
-//! them (copying only a multi-line sequence). FASTQ records have
+//! reader's buffer), so nothing is copied unless you ask. [`Record::raw`]
+//! is the sequence's bytes as they are in the file, line breaks and all,
+//! so `rec.raw.len()` is not the length: [`Record::seq_len`] counts the
+//! bases and [`Record::bases`] gives them (copying only a multi-line
+//! sequence). FASTQ records have
 //! [`Record::qual`] too.
 //!
 //! ```
@@ -60,7 +61,7 @@
 //!
 //! ```no_run
 //! let want = mmft::Want { comp: true, runs: true, ..Default::default() };
-//! mmft::scan(Some("genome.fa.gz".as_ref()), 0, want, |r| {
+//! mmft::scan("genome.fa.gz", 0, want, |r| {
 //!     let gaps = r.runs.len();
 //!     let gc = r.comp.gc() as f64 / r.comp.acgt().max(1) as f64;
 //!     println!("{}\t{}\t{gc:.4}\t{gaps}", String::from_utf8_lossy(r.id()), r.len);
@@ -156,7 +157,7 @@
 //!
 //! ```no_run
 //! let mut r = mmft::open("genome.fa.gz")?;
-//! let mut out = mmft::Out::open(Some("rc.fa.gz".as_ref()), 0)?;
+//! let mut out = mmft::Out::open("rc.fa.gz", 0)?;
 //! while let Some(rec) = r.next()? {
 //!     out.fasta(rec.head, &mmft::seq::revcomp_of(&rec.bases()), 60)?;
 //! }
@@ -255,7 +256,7 @@ pub fn open_with_threads(
     path: impl AsRef<std::path::Path>,
     threads: usize,
 ) -> anyhow::Result<Reader> {
-    io::input::open_reader(Some(path.as_ref()), threads)
+    io::input::open_reader(path.as_ref(), threads)
 }
 
 #[cfg(test)]
