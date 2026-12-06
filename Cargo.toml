@@ -16,7 +16,7 @@ include = ["/src", "/tests", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICEN
 [dependencies]
 anyhow = "1.0.94"
 clap = { version = "4.5.23", features = ["derive", "cargo", "wrap_help"], optional = true }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 itoa = "1.0"
 libdeflater = "1.25"
 memchr = "2.7"
