@@ -31,7 +31,7 @@ use super::bgzf::{self, RandomReader};
 use super::fasta::{id_of, Format};
 use super::input::{self, Compression};
 use super::scan;
-use crate::seq;
+use crate::{seq, util};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs::File;
@@ -131,27 +131,118 @@ pub fn read_fai(path: &Path) -> Result<Fai> {
     Ok(Fai { entries, by_name })
 }
 
-/// The `.fai` for `fasta`, if present and not older than it. An older one
-/// is ignored with a warning on stderr; a FASTQ index gives None.
-pub fn load_if_fresh(fasta: &Path) -> Result<Option<Fai>> {
+/// What `fasta`'s `.fai` is.
+enum FaiState {
+    Fresh(Fai),
+    Missing,
+    /// a FASTQ index (`samtools fqidx`, 6 columns): no use here
+    Fastq,
+    /// older than the FASTA
+    Stale,
+}
+
+fn fai_state(fasta: &Path) -> Result<FaiState> {
     let p = fai_path(fasta);
     if !p.exists() {
-        return Ok(None);
+        return Ok(FaiState::Missing);
     }
-    // a FASTQ index (`samtools fqidx`, 6 columns) is no use here: ignore it
     let mut first = String::new();
     BufReader::new(File::open(&p)?).read_line(&mut first)?;
     if first.trim_end().split('\t').count() == 6 {
-        return Ok(None);
+        return Ok(FaiState::Fastq);
     }
     if !fresh(fasta, &p) {
-        eprintln!(
-            "mmft: warning: ignoring {} (older than the FASTA); rebuild with `mmft faidx`",
-            p.display()
-        );
-        return Ok(None);
+        return Ok(FaiState::Stale);
     }
-    Ok(Some(read_fai(&p)?))
+    Ok(FaiState::Fresh(read_fai(&p)?))
+}
+
+/// The `.fai` for `fasta`, if present and not older than it. An older one
+/// is ignored with a warning on stderr; a FASTQ index gives None.
+pub fn load_if_fresh(fasta: &Path) -> Result<Option<Fai>> {
+    match fai_state(fasta)? {
+        FaiState::Fresh(fai) => Ok(Some(fai)),
+        FaiState::Stale => {
+            eprintln!(
+                "mmft: warning: ignoring {} (older than the FASTA); rebuild with `mmft faidx`",
+                fai_path(fasta).display()
+            );
+            Ok(None)
+        }
+        FaiState::Missing | FaiState::Fastq => Ok(None),
+    }
+}
+
+/// A region's parts as written, before its name is looked up: `whole` is
+/// the whole text when that could be a sequence name too (`chrUn:1-5`
+/// could be one).
+#[doc(hidden)]
+pub struct RegionParts<'a> {
+    pub name: &'a str,
+    pub whole: Option<&'a str>,
+    pub range: Option<&'a str>,
+}
+
+/// Could `r` be meant as a range (digits, commas, k/m/g, '-')?
+fn looks_like_range(r: &str) -> bool {
+    r.chars().any(|c| c.is_ascii_digit())
+        && r.chars().all(|c| {
+            c.is_ascii_digit()
+                || matches!(c, ',' | '_' | '-' | '.' | 'k' | 'K' | 'm' | 'M' | 'g' | 'G')
+        })
+}
+
+/// Splits NAME | NAME:RANGE | {NAME} | {NAME}:RANGE (for names that
+/// contain ':'), as [`Indexed::region`] and `mmft extract` read regions.
+#[doc(hidden)]
+pub fn split_region(s: &str) -> Result<RegionParts<'_>> {
+    let s = s.trim();
+    if s.is_empty() {
+        bail!("empty region");
+    }
+    if let Some(rest) = s.strip_prefix('{') {
+        let Some((name, after)) = rest.split_once('}') else {
+            bail!("region '{s}': missing '}}'");
+        };
+        if after.is_empty() {
+            return Ok(RegionParts {
+                name,
+                whole: None,
+                range: None,
+            });
+        }
+        let Some(range) = after.strip_prefix(':') else {
+            bail!("region '{s}': expected {{NAME}} or {{NAME}}:START-END");
+        };
+        return Ok(RegionParts {
+            name,
+            whole: None,
+            range: Some(range),
+        });
+    }
+    if let Some((name, range)) = s.rsplit_once(':') {
+        if !name.is_empty() && looks_like_range(range) {
+            return Ok(RegionParts {
+                name,
+                whole: Some(s),
+                range: Some(range),
+            });
+        }
+    }
+    Ok(RegionParts {
+        name: s,
+        whole: None,
+        range: None,
+    })
+}
+
+/// The error for a region that names two sequences: `chrUn:1-5` when both
+/// `chrUn` and `chrUn:1-5` exist.
+#[doc(hidden)]
+pub fn ambiguous_region(name: &str, whole: &str, range: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "region '{whole}' is ambiguous: sequences '{name}' and '{whole}' both exist; write {{{name}}}:{range} or {{{whole}}}"
+    )
 }
 
 /// A FASTA file with a usable index, for random access. It can be shared
@@ -188,9 +279,9 @@ impl Indexed {
 
     /// Opens `fasta` with its index, if a usable one exists: a `.fai` no
     /// older than the file, for plain FASTA or BGZF. None otherwise, and
-    /// for plain gzip, zstd or GenBank/EMBL, which can't be indexed. BGZF uses its
-    /// `.gzi` if fresh, or else lists the blocks itself (fast; nothing is
-    /// inflated).
+    /// for plain gzip, zstd or GenBank/EMBL, which can't be indexed
+    /// ([`Indexed::require`] says which instead). BGZF uses its `.gzi` if
+    /// fresh, or else lists the blocks itself (fast; nothing is inflated).
     pub fn open(fasta: &Path) -> Result<Option<Indexed>> {
         let comp = input::file_compression(fasta)?;
         if matches!(comp, Compression::Gzip | Compression::Zstd) {
@@ -200,6 +291,59 @@ impl Indexed {
             return Ok(None);
         };
         Self::with_fai(fasta, comp, fai)
+    }
+
+    /// [`Indexed::open`], but an error saying why there's no usable index
+    /// instead of None: no `.fai`, one older than the file, or a file that
+    /// can't be read at random (plain gzip, zstd, GenBank/EMBL), with what
+    /// to do about it.
+    ///
+    /// ```no_run
+    /// let idx = mmft::Indexed::require("genome.fa.gz")?;
+    /// // Error: genome.fa.gz has no index (genome.fa.gz.fai); make one with
+    /// // `mmft faidx genome.fa.gz`, or use Indexed::open_or_build
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn require(fasta: impl AsRef<Path>) -> Result<Indexed> {
+        let fasta = fasta.as_ref();
+        let comp = input::file_compression(fasta)
+            .with_context(|| format!("cannot open {}", fasta.display()))?;
+        let what = match comp {
+            Compression::Gzip => Some("plain gzip, not BGZF"),
+            Compression::Zstd => Some("zstd"),
+            _ => None,
+        };
+        if let Some(what) = what {
+            bail!(
+                "{} is {what}, so it can't be read at random; recompress it with `bgzip`, or `mmft seq -o out.fa.gz {0}`",
+                fasta.display()
+            );
+        }
+        let p = fai_path(fasta);
+        let fai = match fai_state(fasta)? {
+            FaiState::Fresh(fai) => fai,
+            FaiState::Missing => bail!(
+                "{} has no index ({}); make one with `mmft faidx {0}`, or use Indexed::open_or_build",
+                fasta.display(),
+                p.display()
+            ),
+            FaiState::Fastq => bail!(
+                "{} indexes FASTQ (samtools fqidx), not FASTA; replace it with `mmft faidx {}`",
+                p.display(),
+                fasta.display()
+            ),
+            FaiState::Stale => bail!(
+                "{} is older than {}; rebuild it with `mmft faidx {1}`",
+                p.display(),
+                fasta.display()
+            ),
+        };
+        Self::with_fai(fasta, comp, fai)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} is GenBank/EMBL, which a .fai can't describe; read it in order with mmft::open",
+                fasta.display()
+            )
+        })
     }
 
     /// [`Indexed::open`], or, without a usable `.fai`, with an index built
@@ -278,6 +422,69 @@ impl Indexed {
         self.fai.get(name).map(|i| &self.fai.entries[i])
     }
 
+    /// The sequence and 0-based, half-open base range of `region`, written
+    /// 1-based and inclusive as samtools and `mmft extract` take them:
+    /// `chr1` (all of it), `chr1:1001-2000`, `chr1:1001-` or `chr1:1001`
+    /// (both to the end, as in samtools), `chr1:-2000`. Positions may have
+    /// commas or a k/m/g suffix (`chr1:1.5m-2m`). A name containing `:` is
+    /// written `{NAME}` or `{NAME}:1-100`. An end past the sequence is
+    /// clipped to it; a start past it, or a name not in the index, is an
+    /// error. [`Fetcher::fetch_region`] reads the bases.
+    ///
+    /// ```
+    /// # let dir = std::env::temp_dir().join(format!("mmft-doc-region-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// let fa = dir.join("g.fa");
+    /// std::fs::write(&fa, ">chr1\nACGTACGTAC\nGGGGCCCCTT\nA\n")?;
+    /// let idx = mmft::Indexed::open_or_build(&fa, 1)?.unwrap(); // or require
+    /// let (chr1, start, end) = idx.region("chr1:9-14")?;
+    /// assert_eq!((chr1.name.as_slice(), start, end), (&b"chr1"[..], 8, 14));
+    /// assert_eq!(idx.region("chr1:15-1k")?.1..idx.region("chr1:15-1k")?.2, 14..21);
+    ///
+    /// let mut bases = Vec::new();
+    /// idx.fetcher()?.fetch_region(&idx, "chr1:9-14", &mut bases)?;
+    /// assert_eq!(bases, b"ACGGGG");
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn region(&self, region: &str) -> Result<(&Entry, u64, u64)> {
+        let p = split_region(region)?;
+        let shown = region.trim();
+        let whole = p.whole.and_then(|w| self.entry(w.as_bytes()));
+        let e = match (whole, self.entry(p.name.as_bytes())) {
+            (Some(_), Some(_)) => {
+                return Err(ambiguous_region(p.name, shown, p.range.unwrap_or("")))
+            }
+            (Some(e), None) => return Ok((e, 0, e.len)),
+            (None, Some(e)) => e,
+            (None, None) => bail!(
+                "no sequence '{}' in {}",
+                p.name,
+                fai_path(&self.path).display()
+            ),
+        };
+        let Some(range) = p.range else {
+            return Ok((e, 0, e.len));
+        };
+        let parsed = if range.contains('-') {
+            util::parse_range(range).map(|(a, b)| (a.unwrap_or(1) - 1, b))
+        } else {
+            match util::parse_pos(range) {
+                Ok(0) => Err(anyhow::anyhow!("positions are 1-based")),
+                p => p.map(|p| (p - 1, None)),
+            }
+        };
+        let (start, end) = parsed.with_context(|| format!("bad region '{shown}'"))?;
+        if start >= e.len {
+            bail!(
+                "region '{shown}' starts after the end of {} ({} bases)",
+                p.name,
+                e.len
+            );
+        }
+        Ok((e, start, end.map_or(e.len, |t| t.min(e.len))))
+    }
+
     /// A reader for regions (each thread needs its own).
     pub fn fetcher(&self) -> Result<Fetcher> {
         Ok(Fetcher(match &self.kind {
@@ -290,6 +497,13 @@ impl Indexed {
 }
 
 impl Fetcher {
+    /// Appends the bases of `region` of `idx` (whose fetcher this is) to
+    /// `out`: [`Indexed::region`], then [`Fetcher::fetch`].
+    pub fn fetch_region(&mut self, idx: &Indexed, region: &str, out: &mut Vec<u8>) -> Result<()> {
+        let (e, start, end) = idx.region(region)?;
+        self.fetch(e, start, end, out)
+    }
+
     /// Appends bases `[start, end)` (0-based, half-open) of sequence `e` to
     /// `out`, bases only (no line breaks or spaces). `end` is clipped to the
     /// sequence, and an error says when the bases aren't where the .fai
@@ -419,6 +633,7 @@ impl Lines {
 /// length (other than its last) and a repeated name are errors, and empty
 /// sequences are left out.
 pub fn build(fasta: &Path, threads: usize) -> Result<Vec<Entry>> {
+    let threads = crate::util::threads_or_default(threads);
     let comp = input::file_compression(fasta)?;
     if matches!(comp, Compression::Gzip | Compression::Zstd) {
         let what = if comp == Compression::Gzip {

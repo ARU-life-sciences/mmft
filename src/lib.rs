@@ -1,10 +1,9 @@
 //! A minimal, fast FASTA/FASTQ toolkit, and its readers as a library.
 //!
-//! Possibly the fastest fasta parser out there at the moment.
-//!
 //! The `mmft` command is built with the default `cli` feature. For the
 //! library alone (without clap and regex), depend on it with
-//! `default-features = false`:
+//! `default-features = false`; add `features = ["zstd"]` to read zstd
+//! input too:
 //!
 //! ```toml
 //! [dependencies]
@@ -12,18 +11,25 @@
 //! ```
 //!
 //! Every reader takes FASTA, 4-line FASTQ or GenBank/EMBL (read as FASTA),
-//! plain, gzip or BGZF, detected from the bytes rather than the name, from
-//! a file or `-` for stdin. Errors are `anyhow` errors; malformed input is a
-//! [`ParseError`] inside, with what is wrong and where.
+//! plain, gzip, BGZF or zstd, detected from the bytes rather than the name,
+//! from a file or `-` for stdin. Errors are `anyhow` errors; malformed
+//! input is a [`ParseError`] inside, with what is wrong and where.
+//!
+//! Two conventions hold throughout. Every `threads` argument takes 0 for
+//! [`default_threads`] (the LSF allocation inside an LSF job, else the
+//! cores, at most 8). [`open`] and [`Indexed::require`] take any path;
+//! the rest take `&Path`, or `Option<&Path>` where `None` is stdin, so a
+//! string needs `.as_ref()`: `Some("genome.fa".as_ref())`.
 //!
 //! # Records in order
 //!
 //! [`open`] gives a [`Reader`]. Plain files are memory-mapped, and a
 //! [`Record`] borrows its header and sequence from the mapping (or the
 //! reader's buffer), so nothing is copied unless you ask. [`Record::seq`]
-//! is the raw sequence with its line breaks; [`Record::seq_len`] counts the
-//! bases and [`Record::bases`] gives them without line breaks (copying only
-//! a multi-line sequence). FASTQ records have [`Record::qual`] too.
+//! is the raw sequence with its line breaks, so `rec.seq.len()` is not the
+//! length: [`Record::seq_len`] counts the bases and [`Record::bases`] gives
+//! them (copying only a multi-line sequence). FASTQ records have
+//! [`Record::qual`] too.
 //!
 //! ```
 //! use mmft::Reader;
@@ -33,9 +39,9 @@
 //! let mut gc = Vec::new();
 //! while let Some(rec) = r.next()? {
 //!     let n = rec.bases().iter().filter(|&&b| b == b'G' || b == b'C').count();
-//!     gc.push((rec.id().to_vec(), n));
+//!     gc.push((rec.id().to_vec(), rec.seq_len(), n));
 //! }
-//! assert_eq!(gc, [(b"chr1".to_vec(), 3), (b"chr2".to_vec(), 2)]);
+//! assert_eq!(gc, [(b"chr1".to_vec(), 6, 3), (b"chr2".to_vec(), 2, 2)]);
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
@@ -48,15 +54,16 @@
 //! [`scan`] calls a function for every record with its length and, if
 //! [`Want`] asks, its base composition and runs of N. It cuts the input
 //! into chunks at arbitrary bytes and summarises them on all threads (for
-//! BGZF in the threads that inflate it), FASTA or FASTQ. This is what makes
-//! `mmft stats` take 0.04 s on a 600 Mb genome.
+//! BGZF in the threads that inflate it), FASTA or FASTQ. `mmft stats` is
+//! built on it: 0.04 s for a 600 Mb genome as plain FASTA, 0.14 s as BGZF
+//! (page-cached, on 8 threads; the README has the details).
 //!
 //! ```no_run
 //! let want = mmft::Want { comp: true, runs: true, ..Default::default() };
-//! mmft::scan(Some("genome.fa.gz".as_ref()), 8, want, |r| {
+//! mmft::scan(Some("genome.fa.gz".as_ref()), 0, want, |r| {
 //!     let gaps = r.runs.len();
 //!     let gc = r.comp.gc() as f64 / r.comp.acgt().max(1) as f64;
-//!     println!("{}\t{}\t{gc:.4}\t{gaps}", String::from_utf8_lossy(mmft::id_of(r.head)), r.len);
+//!     println!("{}\t{}\t{gc:.4}\t{gaps}", String::from_utf8_lossy(r.id()), r.len);
 //!     Ok(())
 //! })?;
 //! # Ok::<(), anyhow::Error>(())
@@ -66,7 +73,7 @@
 //!
 //! [`fastq_map`] runs a function on every read on all threads, and hands
 //! the results back to you in input order. Here, the IDs of reads of at
-//! least 8 bases:
+//! least 8 bases (a read's `seq` is one line, so its length is the read's):
 //!
 //! ```
 //! let fq = b"@r1\nACGT\n+\nIIII\n@r2\nACGTACGT\n+\nIIIIIIII\n".to_vec();
@@ -74,8 +81,8 @@
 //! let mut long = Vec::new();
 //! mmft::fastq_map(
 //!     &mut r,
-//!     8,
-//!     |rec| (rec.seq.len() >= 8).then(|| mmft::id_of(rec.head).to_vec()), // in parallel
+//!     0,
+//!     |rec| (rec.seq.len() >= 8).then(|| rec.id().to_vec()), // in parallel
 //!     |id| {
 //!         long.extend(id); // in order, on this thread
 //!         Ok(())
@@ -96,12 +103,12 @@
 //! let mut long = Vec::new();
 //! mmft::fastq_records(
 //!     &mut r,
-//!     8,
+//!     0,
 //!     || (),                    // per-worker state
 //!     Vec::new,                 // a chunk's output
 //!     |_, out: &mut Vec<Vec<u8>>, rec: &mmft::FqRec| {
 //!         if rec.seq.len() >= 8 {
-//!             out.push(mmft::id_of(rec.head).to_vec());
+//!             out.push(rec.id().to_vec());
 //!         }
 //!     },
 //!     |ids| {
@@ -114,19 +121,26 @@
 //! ```
 //!
 //! A malformed read is an error from either: the same [`ParseError`]
-//! the sequential reader gives.
+//! the sequential reader gives. [`qual`] has the quality summaries
+//! (`qual::mean` is the mean quality `mmft seq -Q` filters on).
 //!
 //! # Random access
 //!
 //! [`Indexed`] opens a FASTA with a fresh `.fai` (plus `.gzi` for BGZF;
-//! [`io::fai::build`] makes them) and reads regions without reading the
-//! rest. Each thread uses its own [`Fetcher`].
+//! `mmft faidx` or [`io::fai::build`] makes them) and reads regions without
+//! reading the rest. [`Indexed::require`] fails saying why when there's no
+//! usable index; [`Indexed::open_or_build`] builds one in memory instead.
+//! Each thread reads through its own [`Fetcher`], which appends to the
+//! buffer it is given.
 //!
 //! ```no_run
-//! let idx = mmft::Indexed::open("genome.fa.gz".as_ref())?.expect("no fresh index");
-//! let chr1 = idx.entry(b"chr1").expect("no chr1");
+//! let idx = mmft::Indexed::require("genome.fa.gz")?;
+//! let mut f = idx.fetcher()?;
 //! let mut bases = Vec::new();
-//! idx.fetcher()?.fetch(chr1, 1_000_000, 1_001_000, &mut bases)?; // 0-based, half-open
+//! f.fetch_region(&idx, "chr1:1,000,001-1,001,000", &mut bases)?; // as samtools writes it
+//! bases.clear();
+//! let chr1 = idx.entry(b"chr1").expect("no chr1");
+//! f.fetch(chr1, 1_000_000, 1_001_000, &mut bases)?; // the same, 0-based and half-open
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
@@ -134,13 +148,18 @@
 //!
 //! [`Out`] writes FASTA, FASTQ and tables through a large buffer; a path
 //! ending `.gz` or `.bgz` is written as BGZF on several threads, so it can
-//! be indexed. Call [`Out::finish`] at the end (dropping an `Out` writes
-//! what it holds too, but a BGZF file is then left without its end-of-file
-//! marker, and errors go unreported).
+//! be indexed ([`Out::open_with_level`] sets the compression level). Call
+//! [`Out::finish`] at the end (dropping an `Out` writes what it holds too,
+//! but a BGZF file is then left without its end-of-file marker, and errors
+//! go unreported). Here, every record reverse-complemented, at 60 bases a
+//! line:
 //!
 //! ```no_run
-//! let mut out = mmft::Out::open(Some("out.fa.gz".as_ref()), 8)?;
-//! out.fasta(b"chr1 renamed", b"ACGTACGT", 60)?;
+//! let mut r = mmft::open("genome.fa.gz")?;
+//! let mut out = mmft::Out::open(Some("rc.fa.gz".as_ref()), 0)?;
+//! while let Some(rec) = r.next()? {
+//!     out.fasta(rec.head, &mmft::seq::revcomp_of(&rec.bases()), 60)?;
+//! }
 //! out.finish()?;
 //! # Ok::<(), anyhow::Error>(())
 //! ```
@@ -149,8 +168,9 @@
 //!
 //! [`seq`] has the SIMD kernels the commands use: reverse complement
 //! ([`seq::revcomp`], IUPAC aware), base composition ([`seq::composition`]),
-//! newline stripping, and motif scans. [`translate`] has the NCBI genetic
-//! codes, and [`Dust`] finds low-complexity regions as sdust does.
+//! removing line breaks and spaces ([`seq::strip_non_bases`]), and motif
+//! scans. [`translate`] has the NCBI genetic codes, and [`Dust`] finds
+//! low-complexity regions as sdust does.
 //!
 //! ```
 //! let mut s = b"ACGTNRY".to_vec();
@@ -164,10 +184,11 @@
 //! # Also here
 //!
 //! [`io::bgzf`] reads and writes BGZF on several threads, and reads it at
-//! random through a `.gzi`; [`io::flat`] parses GenBank and EMBL entries
-//! with their features and locations; [`io::input`] opens and sniffs
-//! compressed input; [`qual`] summarises and trims FASTQ base qualities
-//! (Q20/Q30, mean quality as seqkit computes it, cutadapt's trimming).
+//! random through a `.gzi` or by the virtual offsets of a tabix or CSI
+//! index; [`io::flat`] parses GenBank and EMBL entries with their features
+//! and locations; [`io::input`] opens and sniffs compressed input; [`qual`]
+//! summarises and trims FASTQ base qualities (Q20/Q30, mean quality as
+//! seqkit computes it, cutadapt's trimming).
 //!
 //! Items hidden from these pages are the command's own plumbing; they may
 //! change in any release.
@@ -189,13 +210,14 @@ pub mod util;
 pub use dust::Dust;
 pub use io::fai::{Entry, Fetcher, Indexed};
 pub use io::fasta::{desc_of, id_of, Format, ParseError, ParseErrorKind, Reader, Record};
-pub use io::output::Out;
+pub use io::output::{Out, Wrapping};
 pub use io::scan::{fastq_map, fastq_records, records as scan, FqRec, RecInfo, Want};
 pub use seq::Comp;
+pub use util::default_threads;
 
-/// Opens a FASTA, FASTQ or GenBank/EMBL file (plain, gzip or BGZF; `-` for
-/// stdin) to read its records in order. BGZF is inflated on
-/// [`util::default_threads`] threads, at most
+/// Opens a FASTA, FASTQ or GenBank/EMBL file (plain, gzip, BGZF or zstd;
+/// `-` for stdin) to read its records in order. BGZF is inflated on
+/// [`default_threads`] threads, at most
 /// [`io::bgzf::MAX_READER_THREADS`] (8): one reader can't take the data
 /// faster than about 4 inflate. [`open_with_threads`] sets the count.
 ///
@@ -214,7 +236,7 @@ pub fn open(path: impl AsRef<std::path::Path>) -> anyhow::Result<Reader> {
 }
 
 /// [`open`] with BGZF inflated on `threads` threads (at most
-/// [`io::bgzf::MAX_READER_THREADS`]). Read-ahead is two jobs of about 2 MiB
+/// [`io::bgzf::MAX_READER_THREADS`]; 0 for [`default_threads`]). Read-ahead is two jobs of about 2 MiB
 /// per thread, so memory beyond the records themselves is about 6 MiB per
 /// thread. Plain files are memory-mapped and gzip is inflated on one
 /// thread, whatever `threads` is; `1` suits a program that already runs a

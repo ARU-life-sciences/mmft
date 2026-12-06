@@ -18,7 +18,7 @@
 //! through the ordinary reader instead, with the same results.
 
 use super::bgzf;
-use super::fasta::{parse_error, Format, ParseErrorKind, Reader, Rest};
+use super::fasta::{desc_of, id_of, parse_error, Format, ParseErrorKind, Reader, Rest};
 use super::input::{self, Compression};
 use crate::qual::Qual;
 use crate::seq::{self, Comp};
@@ -48,7 +48,8 @@ pub struct Want {
 pub struct RecInfo<'a> {
     /// the header without its `>` or `@`
     pub head: &'a [u8],
-    /// bases: sequence bytes other than `\n`/`\r`
+    /// bases: the sequence's bytes other than line breaks, spaces and
+    /// tabs ([`crate::seq::is_base`])
     pub len: u64,
     /// base composition, if [`Want::comp`] or [`Want::runs`] (else zeros)
     pub comp: &'a Comp,
@@ -63,6 +64,20 @@ pub struct RecInfo<'a> {
     /// the sequence's lines (`Want::lines`)
     #[doc(hidden)]
     pub lines: &'a LineSum,
+}
+
+impl<'a> RecInfo<'a> {
+    /// Sequence ID: the header up to the first space or tab.
+    #[inline]
+    pub fn id(&self) -> &'a [u8] {
+        id_of(self.head)
+    }
+
+    /// Everything after the ID (and its separator), if anything.
+    #[inline]
+    pub fn desc(&self) -> Option<&'a [u8]> {
+        desc_of(self.head)
+    }
 }
 
 /// The lines of a stretch of sequence, as a mergeable summary: its first
@@ -816,6 +831,20 @@ pub struct FqRec<'a> {
     pub qual: &'a [u8],
 }
 
+impl<'a> FqRec<'a> {
+    /// Read ID: the header up to the first space or tab.
+    #[inline]
+    pub fn id(&self) -> &'a [u8] {
+        id_of(self.head)
+    }
+
+    /// Everything after the ID (and its separator), if anything.
+    #[inline]
+    pub fn desc(&self) -> Option<&'a [u8]> {
+        desc_of(self.head)
+    }
+}
+
 fn fq_rec<'a>(b: &'a [u8], h: Range<usize>, s: Range<usize>, q: Range<usize>) -> FqRec<'a> {
     let cr = |x: &'a [u8]| x.strip_suffix(b"\r").unwrap_or(x);
     FqRec {
@@ -864,7 +893,7 @@ impl std::error::Error for Stopped {}
 ///         scores.clear();
 ///         scores.extend(rec.qual.iter().map(|&q| (q - 33) as u32));
 ///         if scores.iter().sum::<u32>() >= 30 * scores.len() as u32 {
-///             ids.push(mmft::id_of(rec.head).to_vec());
+///             ids.push(rec.id().to_vec());
 ///         }
 ///     },
 ///     |ids| {
@@ -890,6 +919,7 @@ where
     W: Fn(&mut S, &mut O, &FqRec) + Sync,
     E: FnMut(O) -> Result<bool>,
 {
+    let threads = crate::util::threads_or_default(threads);
     match r.peek_format()? {
         None => return Ok(()),
         Some(Format::Fasta) => bail!("fastq_records needs FASTQ input"),
@@ -1060,6 +1090,7 @@ where
     M: Fn(&FqRec) -> T + Sync,
     E: FnMut(T) -> Result<()>,
 {
+    let threads = crate::util::threads_or_default(threads);
     fastq_records(
         r,
         threads,
@@ -1076,9 +1107,10 @@ where
 }
 
 /// Calls `f` for every record of `path` (`None`/`-` = stdin), in order,
-/// scanning on `threads` cores where the input allows it: memory-mapped
-/// files, BGZF and streams of FASTA or FASTQ (plain gzip is inflated on
-/// one thread, so that limits it). Re-exported as [`crate::scan`].
+/// scanning on `threads` cores (0 for [`crate::default_threads`]) where
+/// the input allows it: memory-mapped files, BGZF, gzip files and streams
+/// of FASTA or FASTQ (gzip from stdin and zstd are inflated on one thread,
+/// so that limits it). Re-exported as [`crate::scan`].
 ///
 /// An error from `f` stops the scan and is returned.
 ///
@@ -1091,7 +1123,7 @@ where
 /// let want = mmft::Want { comp: true, runs: true, ..Default::default() };
 /// let mut rows = Vec::new();
 /// mmft::scan(Some(&fa), 4, want, |r| {
-///     rows.push((mmft::id_of(r.head).to_vec(), r.len, r.comp.gc(), r.runs.to_vec()));
+///     rows.push((r.id().to_vec(), r.len, r.comp.gc(), r.runs.to_vec()));
 ///     Ok(())
 /// })?;
 /// assert_eq!(rows, [
@@ -1105,6 +1137,7 @@ pub fn records<F>(path: Option<&Path>, threads: usize, want: Want, f: F) -> Resu
 where
     F: FnMut(&RecInfo) -> Result<()>,
 {
+    let threads = crate::util::threads_or_default(threads);
     let mut f = f;
     match parallel(path, threads, want, &mut f) {
         Err(e) if e.is::<Fallback>() => {}

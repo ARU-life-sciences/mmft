@@ -256,6 +256,7 @@ pub fn file_compression(path: &Path) -> Result<Compression> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>, Compression)> {
+    let threads = crate::util::threads_or_default(threads);
     let mut raw: Box<dyn Read + Send> = match path {
         None => Box::new(io::stdin()),
         Some(p) if p.as_os_str() == "-" => Box::new(io::stdin()),
@@ -302,6 +303,7 @@ pub fn open(path: Option<&Path>, threads: usize) -> Result<(Box<dyn Read + Send>
 /// must not be truncated while it is read). [`crate::open_with_threads`]
 /// is this for a path.
 pub fn open_reader(path: Option<&Path>, threads: usize) -> Result<super::fasta::Reader> {
+    let threads = crate::util::threads_or_default(threads);
     use super::fasta::Reader;
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
         let mut f = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;

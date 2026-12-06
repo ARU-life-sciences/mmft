@@ -5,7 +5,9 @@
 //!   independent deflate streams with their uncompressed size and CRC in the
 //!   footer, so they can be decompressed in parallel without any guessing.
 //! * [`RandomReader`]: seeks straight to the block holding an uncompressed
-//!   offset, using a `.gzi` index (for `extract`/`faidx` on `.fa.gz`).
+//!   offset, using a `.gzi` index (for `extract`/`faidx` on `.fa.gz`), or
+//!   reads the chunk between two virtual offsets, as a tabix or CSI index
+//!   gives them ([`virtual_offset`], [`split_virtual`]).
 //! * [`ParWriter`]: compresses output into BGZF blocks in parallel, so
 //!   `-o out.fa.gz` is both fast and indexable by `mmft faidx`/`samtools faidx`.
 //!
@@ -34,6 +36,13 @@
 //! let mut part = Vec::new();
 //! r.read_at(1_000_000, 12, &mut part)?;
 //! assert_eq!(part, &text[1_000_000..1_000_012]);
+//!
+//! // or by virtual offset, with no block list: here from 10 bytes into the
+//! // block at byte 0 to 20 bytes into it
+//! let mut r = RandomReader::open_unindexed(&path)?;
+//! let mut chunk = Vec::new();
+//! r.read_virtual(bgzf::virtual_offset(0, 10), bgzf::virtual_offset(0, 20), &mut chunk)?;
+//! assert_eq!(chunk, &text[10..20]);
 //! # std::fs::remove_dir_all(&dir)?;
 //! # Ok::<(), std::io::Error>(())
 //! ```
@@ -443,7 +452,7 @@ impl ParReader {
     /// waiting to be read, so memory stays under about 6 MiB per thread
     /// (50 MiB at 8) however far ahead the workers could get.
     pub fn new(inner: Box<dyn Read + Send>, threads: usize) -> Self {
-        let threads = threads.clamp(1, MAX_READER_THREADS);
+        let threads = crate::util::threads_or_default(threads).min(MAX_READER_THREADS);
         // a job needs a credit to be issued, and its credit comes back when
         // the reader has used it: whatever order jobs finish in, no more
         // than `window` exist at once
@@ -616,6 +625,7 @@ where
     W: Fn(&mut S, &[u8]) -> O + Sync,
     C: FnMut(&[u8], O) -> anyhow::Result<()>,
 {
+    let threads = crate::util::threads_or_default(threads);
     let mut p = Producer::new(inner);
     let note = Mutex::new(None);
     let note_ref = &note;
@@ -751,62 +761,131 @@ pub fn read_gzi(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     Ok(out)
 }
 
-/// Random access into a BGZF file through its `.gzi` block index. Keeps the
-/// most recently inflated block, so sorted or nearby queries stay cheap.
+/// A BGZF virtual offset, as tabix, CSI and BAI indexes give them: the
+/// compressed offset of a block (`coff`, under 2^48) shifted 16 bits left,
+/// OR the offset into that block's uncompressed data.
+///
+/// ```
+/// use mmft::io::bgzf::{split_virtual, virtual_offset};
+/// let v = virtual_offset(1_234_567, 89);
+/// assert_eq!(v, 1_234_567 << 16 | 89);
+/// assert_eq!(split_virtual(v), (1_234_567, 89));
+/// ```
+#[inline]
+pub fn virtual_offset(coff: u64, within: u16) -> u64 {
+    debug_assert!(coff < 1 << 48, "BGZF compressed offset {coff} is over 2^48");
+    coff << 16 | within as u64
+}
+
+/// The parts of virtual offset `v`: the compressed offset of its block, and
+/// the offset into the block's uncompressed data ([`virtual_offset`]).
+#[inline]
+pub fn split_virtual(v: u64) -> (u64, u16) {
+    (v >> 16, v as u16)
+}
+
+/// Random access into a BGZF file: by uncompressed offset through its block
+/// list (a `.gzi`, or [`scan_blocks`]), or by virtual offset, as tabix and
+/// CSI indexes give them, with no block list at all. Keeps the most
+/// recently inflated block, so sorted or nearby reads stay cheap.
 pub struct RandomReader {
     file: BufReader<File>,
     gzi: Arc<Vec<(u64, u64)>>,
+    /// opened without a block list: reads by virtual offset only
+    unindexed: bool,
     d: Decompressor,
     cdata: Vec<u8>,
-    /// (block's compressed offset, its uncompressed offset, block size, data)
-    cache: Option<(u64, u64, u64, Vec<u8>)>,
+    cache: Option<Cached>,
+}
+
+/// The block [`RandomReader`] inflated last.
+struct Cached {
+    /// compressed offset
+    coff: u64,
+    /// uncompressed offset, when known (reads by virtual offset don't need it)
+    uoff: Option<u64>,
+    /// compressed size
+    csize: u64,
+    data: Vec<u8>,
 }
 
 impl RandomReader {
     /// Opens the BGZF file `path` with its block list (from [`read_gzi`] or
-    /// [`scan_blocks`]; shared, so several readers can use one).
+    /// [`scan_blocks`]; shared, so several readers can use one), to read by
+    /// uncompressed offset ([`RandomReader::read_at`]), and by virtual
+    /// offset too.
     pub fn open(path: &Path, gzi: Arc<Vec<(u64, u64)>>) -> io::Result<Self> {
         Ok(RandomReader {
             file: BufReader::with_capacity(1 << 16, File::open(path)?),
             gzi,
+            unindexed: false,
             d: Decompressor::new(),
             cdata: Vec::with_capacity(65536),
             cache: None,
         })
     }
 
-    /// Loads the block at compressed offset `coff` (uncompressed offset `uoff`).
-    fn load(&mut self, coff: u64, uoff: u64) -> io::Result<()> {
-        if matches!(&self.cache, Some((c, ..)) if *c == coff) {
+    /// Opens the BGZF file `path` without a block list, to read it by
+    /// virtual offset ([`RandomReader::read_virtual`]): the chunks a tabix
+    /// or CSI index gives need nothing else. Nothing is read until then.
+    pub fn open_unindexed(path: impl AsRef<Path>) -> io::Result<Self> {
+        let mut r = Self::open(path.as_ref(), Arc::new(Vec::new()))?;
+        r.unindexed = true;
+        Ok(r)
+    }
+
+    /// Loads the block at compressed offset `coff` (uncompressed offset
+    /// `uoff`, if known); `hint` ends the messages for a missing block.
+    fn load(&mut self, coff: u64, uoff: Option<u64>, hint: &str) -> io::Result<()> {
+        if let Some(c) = self.cache.as_mut().filter(|c| c.coff == coff) {
+            c.uoff = c.uoff.or(uoff);
             return Ok(());
         }
         self.file.seek(SeekFrom::Start(coff))?;
         self.cdata.clear();
         let (b, csize) = match read_block(&mut self.file, &mut self.cdata, coff)? {
             Next::Block(b, csize) => (b, csize),
-            Next::End => return Err(bad("read past the end of the BGZF data (stale .fai/.gzi?)")),
+            Next::End => return Err(bad(format!("read past the end of the BGZF data ({hint})"))),
             Next::Member(_) | Next::NotGzip(_) => {
-                return Err(bad(format!(
-                    "no BGZF block at byte {coff} (stale .fai/.gzi?)"
-                )))
+                return Err(bad(format!("no BGZF block at byte {coff} ({hint})")))
             }
         };
-        let mut buf = match self.cache.take() {
-            Some((.., v)) => v,
+        let mut data = match self.cache.take() {
+            Some(c) => c.data,
             None => Vec::new(),
         };
-        buf.resize(b.isize as usize, 0);
-        inflate_block(&mut self.d, &self.cdata[..b.clen], &mut buf, b.crc)?;
-        self.cache = Some((coff, uoff, csize, buf));
+        data.resize(b.isize as usize, 0);
+        inflate_block(&mut self.d, &self.cdata[..b.clen], &mut data, b.crc)?;
+        self.cache = Some(Cached {
+            coff,
+            uoff,
+            csize,
+            data,
+        });
         Ok(())
     }
 
-    /// Appends `len` uncompressed bytes starting at uncompressed offset `off`.
+    /// Appends `len` uncompressed bytes starting at uncompressed offset
+    /// `off`. Needs the block list: a reader from
+    /// [`RandomReader::open_unindexed`] reads by virtual offset only.
     pub fn read_at(&mut self, off: u64, len: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        if self.unindexed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "this RandomReader has no block list, so it reads by virtual offset only (read_virtual); open it with RandomReader::open and a .gzi or scan_blocks to read by uncompressed offset",
+            ));
+        }
         let i = self.gzi.partition_point(|e| e.1 <= off).saturating_sub(1);
-        let (mut coff, mut uoff) = self.gzi[i];
+        // an empty list (a BGZF file with no data) starts at the start
+        let (mut coff, mut uoff) = self.gzi.get(i).copied().unwrap_or((0, 0));
         // the cached block may be a better (later) starting point
-        if let Some((c, u, _, data)) = &self.cache {
+        if let Some(Cached {
+            coff: c,
+            uoff: Some(u),
+            data,
+            ..
+        }) = &self.cache
+        {
             if *u <= off && off < *u + data.len() as u64 {
                 coff = *c;
                 uoff = *u;
@@ -815,22 +894,113 @@ impl RandomReader {
         let mut need = len;
         let mut pos = off;
         while need > 0 {
-            self.load(coff, uoff)?;
-            let (_, _, csize, data) = self.cache.as_ref().unwrap();
-            let blen = data.len() as u64;
+            self.load(coff, Some(uoff), "stale .fai/.gzi?")?;
+            let c = self.cache.as_ref().unwrap();
+            let blen = c.data.len() as u64;
             if pos < uoff + blen {
                 let s = (pos - uoff) as usize;
-                let n = need.min(data.len() - s);
-                out.extend_from_slice(&data[s..s + n]);
+                let n = need.min(c.data.len() - s);
+                out.extend_from_slice(&c.data[s..s + n]);
                 need -= n;
                 pos += n as u64;
             }
             // empty blocks (EOF markers, also found mid-file in concatenated
             // BGZF) are skipped; reading past the real end fails in `load`
-            coff += csize;
+            coff += c.csize;
             uoff += blen;
         }
         Ok(())
+    }
+
+    /// Appends the uncompressed bytes from virtual offset `beg` up to
+    /// virtual offset `end`: one chunk of a tabix or CSI index, which holds
+    /// whole records. `end` may be at the end of a block's data or at the
+    /// start of the next block, as htslib writes either; empty blocks (the
+    /// end-of-file marker, and those inside concatenated BGZF files) are
+    /// passed over. `end == beg` reads nothing; `end` before `beg`, or an
+    /// offset past the end of its block's data, is an error.
+    ///
+    /// ```
+    /// use mmft::io::bgzf::{self, ParWriter, RandomReader};
+    /// use std::io::Write;
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("mmft-doc-rv-{}", std::process::id()));
+    /// # std::fs::create_dir_all(&dir)?;
+    /// let path = dir.join("lines.txt.gz");
+    /// let text: Vec<u8> = (0..100_000).flat_map(|i| format!("line {i}\n").into_bytes()).collect();
+    /// let mut w = ParWriter::new(Box::new(std::fs::File::create(&path)?), 2, 6);
+    /// w.write_all(&text)?;
+    /// w.finish()?;
+    ///
+    /// // say an index gives the chunk from 100 bytes into the second block to
+    /// // the start of the fourth (the block list here is only to make them)
+    /// let blocks = bgzf::scan_blocks(&path)?; // (compressed, uncompressed) offsets
+    /// let beg = bgzf::virtual_offset(blocks[1].0, 100);
+    /// let end = bgzf::virtual_offset(blocks[3].0, 0);
+    ///
+    /// let mut r = RandomReader::open_unindexed(&path)?;
+    /// let mut chunk = Vec::new();
+    /// r.read_virtual(beg, end, &mut chunk)?;
+    /// assert_eq!(chunk, &text[blocks[1].1 as usize + 100..blocks[3].1 as usize]);
+    /// # std::fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn read_virtual(&mut self, beg: u64, end: u64, out: &mut Vec<u8>) -> io::Result<()> {
+        let show = |v: u64| {
+            let (c, w) = split_virtual(v);
+            format!("virtual offset {v} (block at byte {c}, offset {w})")
+        };
+        if end < beg {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "BGZF chunk ends at {} before it starts at {}",
+                    show(end),
+                    show(beg)
+                ),
+            ));
+        }
+        let (mut c, mut w) = split_virtual(beg);
+        let (ec, ew) = split_virtual(end);
+        let had = out.len();
+        let res = (|| -> io::Result<()> {
+            while (c, w) != (ec, ew) {
+                if c > ec {
+                    return Err(bad(format!(
+                        "{} isn't at a BGZF block of this file (stale index?)",
+                        show(end)
+                    )));
+                }
+                self.load(c, None, "stale index?")?;
+                let blk = self.cache.as_ref().unwrap();
+                let stop = if c == ec { ew as usize } else { blk.data.len() };
+                let bad_at = if w as usize > blk.data.len() {
+                    Some(virtual_offset(c, w))
+                } else if c == ec && ew as usize > blk.data.len() {
+                    Some(end)
+                } else {
+                    None
+                };
+                if let Some(v) = bad_at {
+                    return Err(bad(format!(
+                        "{} is past the end of its block, which holds {} bytes (stale index?)",
+                        show(v),
+                        blk.data.len()
+                    )));
+                }
+                out.extend_from_slice(&blk.data[w as usize..stop]);
+                if c == ec {
+                    break;
+                }
+                c += blk.csize;
+                w = 0;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            out.truncate(had);
+        }
+        res
     }
 }
 
@@ -854,10 +1024,11 @@ pub struct ParWriter {
 }
 
 impl ParWriter {
-    /// Compresses into `inner` on `threads` threads at libdeflate `level`
-    /// (0-12; anything else means 6, the default).
+    /// Compresses into `inner` on `threads` threads (0 for
+    /// [`crate::default_threads`]) at libdeflate `level` (0-12; anything
+    /// else means 6, the default).
     pub fn new(inner: Box<dyn Write + Send>, threads: usize, level: i32) -> Self {
-        let threads = threads.max(1);
+        let threads = crate::util::threads_or_default(threads);
         let lvl = CompressionLvl::new(level).unwrap_or_default();
         let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
         let rx = Arc::new(Mutex::new(rx));
@@ -1195,6 +1366,218 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A file of its own (tests run in parallel), removed when dropped.
+    struct TempFile(std::path::PathBuf);
+
+    impl TempFile {
+        fn of(z: &[u8]) -> TempFile {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let p = std::env::temp_dir().join(format!(
+                "mmft-bgzf-rv-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&p, z).unwrap();
+            TempFile(p)
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// BGZF blocks holding `data` cut at `sizes` (0 makes an empty block),
+    /// without an EOF marker.
+    fn blocks_of(data: &[u8], sizes: &[usize]) -> Vec<u8> {
+        let mut c = Compressor::new(CompressionLvl::default());
+        let (mut z, mut at) = (Vec::new(), 0);
+        for &n in sizes {
+            compress_block(&mut c, &data[at..at + n], &mut z).unwrap();
+            at += n;
+        }
+        assert_eq!(at, data.len());
+        z
+    }
+
+    /// Every block of `z`, empty ones too, as (compressed offset,
+    /// uncompressed offset, data size), then (z.len(), total, 0) for the end.
+    fn all_blocks(z: &[u8]) -> Vec<(u64, u64, u64)> {
+        let (mut c, mut u, mut out, mut scratch) = (0u64, 0u64, Vec::new(), Vec::new());
+        let mut r = io::Cursor::new(z);
+        while let Next::Block(b, size) = read_block(&mut r, &mut scratch, c).unwrap() {
+            out.push((c, u, b.isize as u64));
+            c += size;
+            u += b.isize as u64;
+        }
+        out.push((z.len() as u64, u, 0));
+        out
+    }
+
+    fn lines(n: usize, seed: u64) -> Vec<u8> {
+        let mut rng = crate::util::Rng::new(seed);
+        (0..n)
+            .flat_map(|i| {
+                let w = rng.below(60) as usize;
+                format!("chr{}\t{i}\t{}\t{}\n", i % 7, i + w, "ACGT".repeat(w % 9)).into_bytes()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn read_virtual_matches_read_at_and_the_data() {
+        let mut rng = crate::util::Rng::new(7);
+        // ParWriter's full blocks; and blocks of random sizes, empty ones
+        // among them, then a second BGZF file after the first's EOF marker
+        let a = lines(60_000, 1);
+        let b = lines(20_000, 2);
+        let cut = |d: &[u8], rng: &mut crate::util::Rng| {
+            let mut sizes = Vec::new();
+            let mut left = d.len();
+            while left > 0 {
+                let n = if rng.below(5) == 0 {
+                    0
+                } else {
+                    (1 + rng.below(BLOCK_DATA as u64)) as usize
+                };
+                sizes.push(n.min(left));
+                left -= n.min(left);
+            }
+            blocks_of(d, &sizes)
+        };
+        let mut two = cut(&a, &mut rng);
+        two.extend_from_slice(&EOF_BLOCK);
+        two.extend(cut(&b, &mut rng));
+        two.extend_from_slice(&EOF_BLOCK);
+        for (z, data) in [(bgzf_of(&a), a.clone()), (two, [&a[..], &b[..]].concat())] {
+            let f = TempFile::of(&z);
+            let blocks = all_blocks(&z);
+            assert!(blocks.len() > 10 && blocks.iter().any(|b| b.2 == 0));
+            let n = data.len() as u64;
+            // a random one of the virtual offsets of uncompressed position p:
+            // its block, or the end of an earlier one, or empty blocks there
+            let virt = |p: u64, rng: &mut crate::util::Rng| {
+                let at: Vec<_> = blocks
+                    .iter()
+                    .filter(|b| b.1 <= p && p <= b.1 + b.2)
+                    .collect();
+                let b = at[rng.below(at.len() as u64) as usize];
+                virtual_offset(b.0, (p - b.1) as u16)
+            };
+            let gzi = Arc::new(scan_blocks(&f.0).unwrap());
+            let mut bare = RandomReader::open_unindexed(&f.0).unwrap();
+            let mut listed = RandomReader::open(&f.0, gzi).unwrap();
+            // positions at block boundaries a third of the time, where a
+            // virtual offset can be written more than one way
+            let pos = |lo: u64, rng: &mut crate::util::Rng| {
+                let k = rng.below(blocks.len() as u64) as usize;
+                if rng.below(3) == 0 && blocks[k].1 >= lo {
+                    blocks[k].1
+                } else {
+                    lo + rng.below((n - lo).min(100_000) + 1)
+                }
+            };
+            let mut ends = 0;
+            for _ in 0..600 {
+                let p = pos(0, &mut rng);
+                let q = pos(p, &mut rng);
+                let beg = virt(p, &mut rng);
+                let end = if q == p { beg } else { virt(q, &mut rng) };
+                ends += (q > p && split_virtual(end).1 == 0) as usize;
+                let want = &data[p as usize..q as usize];
+                let mut got = Vec::new();
+                bare.read_virtual(beg, end, &mut got).unwrap();
+                assert!(got == want, "unindexed {p}..{q} = {beg}..{end}");
+                got.clear();
+                listed.read_virtual(beg, end, &mut got).unwrap();
+                assert!(got == want, "listed {p}..{q} = {beg}..{end}");
+                got.clear();
+                listed.read_at(p, (q - p) as usize, &mut got).unwrap();
+                assert!(got == want, "read_at {p}..{q}");
+            }
+            assert!(ends > 30, "too few chunks end at a block start: {ends}");
+        }
+    }
+
+    #[test]
+    fn read_virtual_edges() {
+        let data = lines(200, 3);
+        assert!(data.len() > 3000);
+        let mut z = blocks_of(&data[..3000], &[1000, 0, 2000]);
+        z.extend_from_slice(&EOF_BLOCK);
+        let gz_at = z.len() as u64;
+        z.extend(gzip_of(&data[3000..], None));
+        let f = TempFile::of(&z);
+        let b = all_blocks(&z);
+        let (c0, c1, c2, eof) = (b[0].0, b[1].0, b[2].0, b[3].0);
+        assert_eq!((b[0].2, b[1].2, b[2].2, b[3].2), (1000, 0, 2000, 0));
+        let v = virtual_offset;
+        let mut r = RandomReader::open_unindexed(&f.0).unwrap();
+        let mut read = |beg, end| {
+            let mut out = b"kept".to_vec();
+            let res = r.read_virtual(beg, end, &mut out);
+            match res {
+                Ok(()) => Ok(out[4..].to_vec()),
+                Err(e) => {
+                    assert_eq!(out, b"kept", "an error leaves `out` as it was");
+                    Err(e.to_string())
+                }
+            }
+        };
+        // from the end of a block, across an empty one
+        assert_eq!(read(v(c0, 1000), v(c2, 500)).unwrap(), &data[1000..1500]);
+        // to the end of a block, written either way
+        for end in [v(c0, 1000), v(c1, 0), v(c2, 0)] {
+            assert_eq!(read(v(c0, 10), end).unwrap(), &data[10..1000]);
+        }
+        // to the EOF marker, or the end of the BGZF data
+        assert_eq!(read(v(c2, 0), v(eof, 0)).unwrap(), &data[1000..3000]);
+        assert_eq!(read(v(c2, 0), v(gz_at, 0)).unwrap(), &data[1000..3000]);
+        assert_eq!(read(v(c1, 0), v(c2, 2000)).unwrap(), &data[1000..3000]);
+        // nothing, without reading
+        assert_eq!(read(v(c2, 7), v(c2, 7)).unwrap(), b"");
+        assert_eq!(read(v(999_999, 0), v(999_999, 0)).unwrap(), b"");
+        // end before start
+        let e = read(v(c2, 5), v(c2, 4)).unwrap_err();
+        assert!(e.contains("before it starts"), "{e}");
+        // offsets past the end of their block
+        let e = read(v(c0, 1001), v(c2, 0)).unwrap_err();
+        assert!(
+            e.contains(&format!("virtual offset {} ", v(c0, 1001))),
+            "{e}"
+        );
+        assert!(
+            e.contains("past the end of its block, which holds 1000 bytes"),
+            "{e}"
+        );
+        let e = read(v(c0, 0), v(c2, 2001)).unwrap_err();
+        assert!(
+            e.contains(&format!("virtual offset {} ", v(c2, 2001))),
+            "{e}"
+        );
+        // an end inside a block, a start that isn't at one, a gzip member
+        let e = read(v(c0, 0), v(c2 + 5, 0)).unwrap_err();
+        assert!(e.contains("isn't at a BGZF block"), "{e}");
+        let e = read(v(c0 + 5, 0), v(c2, 0)).unwrap_err();
+        assert!(
+            e.contains(&format!("no BGZF block at byte {}", c0 + 5)),
+            "{e}"
+        );
+        let e = read(v(gz_at, 0), v(gz_at, 5)).unwrap_err();
+        assert!(e.contains(&format!("no BGZF block at byte {gz_at}")), "{e}");
+        // past the end of the file
+        let n = z.len() as u64;
+        let e = read(v(n, 0), v(n + 100, 0)).unwrap_err();
+        assert!(e.contains("read past the end of the BGZF data"), "{e}");
+        // and the cache still serves the right block afterwards
+        assert_eq!(read(v(c0, 0), v(c0, 3)).unwrap(), &data[..3]);
+        // no block list: no reading by uncompressed offset
+        let e = r.read_at(0, 3, &mut Vec::new()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("read_virtual"), "{e}");
     }
 
     /// The compressed offsets of the blocks of `z`.

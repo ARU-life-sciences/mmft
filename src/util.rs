@@ -17,6 +17,16 @@ pub fn default_threads() -> usize {
         .unwrap_or(1)
 }
 
+/// `n` threads, or [`default_threads`] for 0, as every `threads` argument
+/// in this crate takes it.
+pub(crate) fn threads_or_default(n: usize) -> usize {
+    if n == 0 {
+        default_threads()
+    } else {
+        n
+    }
+}
+
 /// xoshiro256** seeded through splitmix64: fast, reproducible, good enough
 /// for sampling.
 #[doc(hidden)]

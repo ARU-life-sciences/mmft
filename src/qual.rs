@@ -67,7 +67,8 @@ pub fn phred(err: f64, bases: u64) -> Option<f64> {
 }
 
 /// The mean quality of quality bytes `q` (see the module docs); None for
-/// no bases.
+/// no bases. `mmft seq -Q` keeps the reads whose mean this is at least
+/// its threshold, and `mmft stats` reports it per file as `mean_qual`.
 ///
 /// ```
 /// assert_eq!(mmft::qual::mean(b"IIII").map(|m| m.round()), Some(40.0));

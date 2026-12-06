@@ -139,7 +139,7 @@ enum Store {
 
 /// Reads FASTA or FASTQ records in order.
 ///
-/// Make one with [`crate::open`] for a file (plain, gzip or BGZF) or with
+/// Make one with [`crate::open`] for a file (plain, gzip, BGZF or zstd) or with
 /// [`Reader::new`] around any [`Read`] of uncompressed text. GenBank and
 /// EMBL text is converted to FASTA on the way in either way. Errors are
 /// [`anyhow::Error`]s, with a [`ParseError`] inside for malformed input.
@@ -252,7 +252,8 @@ pub struct Record<'a> {
     /// the raw sequence: multi-line FASTA keeps its `\n`/`\r` bytes, and
     /// any spaces or tabs in its lines, which aren't bases
     /// ([`crate::seq::is_base`]); FASTQ's is one line, without its line
-    /// ending
+    /// ending. So `seq.len()` is not the length: use [`Record::seq_len`],
+    /// and [`Record::bases`] for the bases
     pub seq: &'a [u8],
     /// bytes in `seq` that aren't bases (line breaks, spaces), counted
     /// while reading (unless the reader was told not to): use
@@ -274,6 +275,14 @@ impl<'a> Record<'a> {
     #[inline]
     pub fn desc(&self) -> Option<&'a [u8]> {
         desc_of(self.head)
+    }
+
+    /// The raw sequence bytes, as [`Record::seq`] holds them: with a
+    /// multi-line FASTA record's line breaks, so not its length. For the
+    /// bases use [`Record::bases`], and [`Record::seq_len`] to count them.
+    #[inline]
+    pub fn raw(&self) -> &'a [u8] {
+        self.seq
     }
 
     /// Number of sequence bases: the raw length minus line breaks, and minus

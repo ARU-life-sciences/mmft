@@ -172,15 +172,6 @@ fn ends_of(q: &Req, n: u64) -> [Req; 2] {
     [h, t]
 }
 
-/// Could `r` be meant as a range (digits, commas, k/m/g, '-')?
-fn looks_like_range(r: &str) -> bool {
-    r.chars().any(|c| c.is_ascii_digit())
-        && r.chars().all(|c| {
-            c.is_ascii_digit()
-                || matches!(c, ',' | '_' | '-' | '.' | 'k' | 'K' | 'm' | 'M' | 'g' | 'G')
-        })
-}
-
 /// START-END (either may be left out), or one position. With `circular`,
 /// START may be after END (the range runs across the origin).
 fn parse_range_or_pos(r: &str, circular: bool) -> Result<(Option<u64>, Option<u64>)> {
@@ -228,32 +219,15 @@ fn ranged(name: &str, whole: Option<&str>, range: &str, rc: bool, circular: bool
 }
 
 /// NAME | NAME:START-END | NAME:START- | NAME:START, or {NAME}[:RANGE] for
-/// names that contain ':'.
+/// names that contain ':', split as the library's `Indexed::region` splits
+/// them.
 fn parse_region(s: &str, rc: bool, circular: bool) -> Result<Req> {
-    let s = s.trim();
-    if s.is_empty() {
-        bail!("empty region");
+    let p = fai::split_region(s)?;
+    match p.range {
+        None => Ok(whole_req(p.name, rc)),
+        Some(range) => ranged(p.name, p.whole, range, rc, circular)
+            .with_context(|| format!("bad region '{}'", s.trim())),
     }
-    if let Some(rest) = s.strip_prefix('{') {
-        let Some((name, after)) = rest.split_once('}') else {
-            bail!("region '{s}': missing '}}'");
-        };
-        if after.is_empty() {
-            return Ok(whole_req(name, rc));
-        }
-        let Some(range) = after.strip_prefix(':') else {
-            bail!("region '{s}': expected {{NAME}} or {{NAME}}:START-END");
-        };
-        return ranged(name, None, range, rc, circular)
-            .with_context(|| format!("bad region '{s}'"));
-    }
-    if let Some((name, range)) = s.rsplit_once(':') {
-        if !name.is_empty() && looks_like_range(range) {
-            return ranged(name, Some(s), range, rc, circular)
-                .with_context(|| format!("bad region '{s}'"));
-        }
-    }
-    Ok(whole_req(s, rc))
 }
 
 fn ambiguous(req: &Req) -> anyhow::Error {
@@ -264,9 +238,7 @@ fn ambiguous(req: &Req) -> anyhow::Error {
         .unwrap_or("")
         .trim_start_matches(':')
         .to_string();
-    anyhow::anyhow!(
-        "region '{w}' is ambiguous: sequences '{n}' and '{w}' both exist; write {{{n}}}:{range} or {{{w}}}"
-    )
+    fai::ambiguous_region(&n, &w, &range)
 }
 
 fn parse_bed(path: &Path, rc_all: bool, names: bool, circular: bool) -> Result<Vec<Req>> {

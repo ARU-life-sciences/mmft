@@ -306,10 +306,13 @@ records in order (from the memory map or buffer, without copying;
 `mmft::fastq_map` runs a function on every read on all threads and hands the
 results back in order (`fastq_records` is its full form); `mmft::scan`
 summarises every record (length, composition, N runs) on all threads;
-`Indexed` reads regions through `.fai`/`.gzi`; `Out` writes FASTA, FASTQ or
-BGZF; `seq`, `translate` and `Dust` hold the sequence kernels. Malformed
-input is a `ParseError` (what and where) inside the `anyhow::Error`. The
-library needs none of the command's dependencies:
+`Indexed` reads regions such as `chr1:1001-2000` through `.fai`/`.gzi`, and
+`io::bgzf::RandomReader` reads BGZF by the virtual offsets of a tabix or CSI
+index; `Out` writes FASTA, FASTQ or BGZF; `seq`, `translate` and `Dust` hold
+the sequence kernels. Malformed input is a `ParseError` (what and where)
+inside the `anyhow::Error`. Every `threads` argument takes 0 for the default.
+The library needs none of the command's dependencies (add
+`features = ["zstd"]` to read zstd):
 
 ```toml
 [dependencies]

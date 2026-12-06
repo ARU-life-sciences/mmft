@@ -138,9 +138,25 @@ pub fn is_compressed_name(p: &Path) -> bool {
 
 impl Out {
     /// Writes to `path`, or stdout for `None` or `-`. Names ending `.gz`,
-    /// `.bgz` or `.bgzf` are BGZF-compressed on `threads` threads (stdout
-    /// never is).
+    /// `.bgz` or `.bgzf` are BGZF-compressed on `threads` threads (0 for
+    /// [`crate::default_threads`]), at libdeflate level 6 (stdout never
+    /// is compressed); [`Out::open_with_level`] sets the level.
     pub fn open(path: Option<&Path>, threads: usize) -> Result<Out> {
+        Self::open_with_level(path, threads, 6)
+    }
+
+    /// [`Out::open`] with BGZF at libdeflate `level`: 1 (fastest) to 12
+    /// (smallest), or 0 for none (stored blocks); 6 is the default, and any
+    /// other value means it.
+    ///
+    /// ```no_run
+    /// // a big file to be read once: fast compression is plenty
+    /// let mut out = mmft::Out::open_with_level(Some("tmp.fa.gz".as_ref()), 0, 1)?;
+    /// out.fasta(b"chr1", b"ACGT", 60)?;
+    /// out.finish()?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn open_with_level(path: Option<&Path>, threads: usize, level: i32) -> Result<Out> {
         let sink = match path {
             None => Sink::Plain(raw_stdout()),
             Some(p) if p.as_os_str() == "-" => Sink::Plain(raw_stdout()),
@@ -148,7 +164,7 @@ impl Out {
                 let f =
                     File::create(p).with_context(|| format!("cannot create {}", p.display()))?;
                 if is_compressed_name(p) {
-                    Sink::Bgzf(ParWriter::new(Box::new(f), threads, 6))
+                    Sink::Bgzf(ParWriter::new(Box::new(f), threads, level))
                 } else {
                     Sink::Plain(Box::new(f))
                 }
