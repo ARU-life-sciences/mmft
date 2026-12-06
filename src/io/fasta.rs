@@ -360,7 +360,7 @@ pub fn desc_of(head: &[u8]) -> Option<&[u8]> {
     memchr::memchr2(b' ', b'\t', head).map(|i| &head[i + 1..])
 }
 
-fn trim_cr(s: &[u8]) -> &[u8] {
+pub(crate) fn trim_cr(s: &[u8]) -> &[u8] {
     match s.last() {
         Some(b'\r') => &s[..s.len() - 1],
         _ => s,
@@ -943,12 +943,14 @@ impl Reader {
             return Ok(None);
         };
         if fmt == Format::Fastq {
-            let mut n = 0u64;
+            // the sequence line, less a `\r` ending it, as `next` reads it
+            let (mut n, mut last) = (0u64, None);
             self.stream_body(fmt, |c| {
-                n += (c.len() - seq::count_byte(c, b'\r')) as u64;
+                n += c.len() as u64;
+                last = c.last().copied().or(last);
                 Ok(())
             })?;
-            return Ok(Some(n));
+            return Ok(Some(n - (last == Some(b'\r')) as u64));
         }
         let mut n = 0u64;
         let mut from = self.pos;
@@ -1053,18 +1055,21 @@ impl Reader {
                 }
             }
             Format::Fastq => {
-                let mut seq_len = 0usize;
+                // the sequence line's length, less a `\r` ending it
+                let (mut seq_len, mut last) = (0usize, None);
                 // sequence line
                 loop {
                     if let Some(i) = memchr(b'\n', &self.data()[self.pos..self.end]) {
                         let s = &self.data()[self.pos..self.pos + i];
-                        seq_len += s.len() - seq::count_byte(s, b'\r');
+                        seq_len += s.len();
+                        last = s.last().copied().or(last);
                         f(s)?;
                         self.pos += i + 1;
                         break;
                     }
                     let s = &self.data()[self.pos..self.end];
-                    seq_len += s.len() - seq::count_byte(s, b'\r');
+                    seq_len += s.len();
+                    last = s.last().copied().or(last);
                     f(s)?;
                     self.pos = self.end;
                     if !self.fill()? {
@@ -1082,6 +1087,7 @@ impl Reader {
                     return Err(parse_error(ParseErrorKind::Truncated, self.rec_start));
                 }
                 // quality line
+                seq_len -= (last == Some(b'\r')) as usize;
                 let (q, _) = self.skip_line()?;
                 if q != seq_len {
                     return Err(parse_error(ParseErrorKind::UnequalLengths, self.rec_start));
@@ -1091,22 +1097,21 @@ impl Reader {
         }
     }
 
-    /// Skips to just past the next newline; returns the line's length (not
-    /// counting `\r`) and whether a newline ended it (false at EOF).
+    /// Skips to just past the next newline; returns the line's length (less
+    /// a `\r` ending it, as [`trim_cr`]) and whether a newline ended it
+    /// (false at EOF).
     fn skip_line(&mut self) -> io::Result<(usize, bool)> {
-        let mut n = 0;
+        let (mut n, mut last) = (0, None);
         loop {
-            if let Some(i) = memchr(b'\n', &self.data()[self.pos..self.end]) {
-                let s = &self.data()[self.pos..self.pos + i];
-                n += s.len() - seq::count_byte(s, b'\r');
-                self.pos += i + 1;
-                return Ok((n, true));
-            }
-            let s = &self.data()[self.pos..self.end];
-            n += s.len() - seq::count_byte(s, b'\r');
-            self.pos = self.end;
-            if !self.fill()? {
-                return Ok((n, false));
+            let (s, found) = match memchr(b'\n', &self.data()[self.pos..self.end]) {
+                Some(i) => (&self.data()[self.pos..self.pos + i], true),
+                None => (&self.data()[self.pos..self.end], false),
+            };
+            n += s.len();
+            last = s.last().copied().or(last);
+            self.pos += s.len() + found as usize;
+            if found || !self.fill()? {
+                return Ok((n - (last == Some(b'\r')) as usize, found));
             }
         }
     }

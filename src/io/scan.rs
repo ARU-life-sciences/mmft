@@ -18,7 +18,7 @@
 //! through the ordinary reader instead, with the same results.
 
 use super::bgzf;
-use super::fasta::{desc_of, id_of, parse_error, Format, ParseErrorKind, Reader, Rest};
+use super::fasta::{desc_of, id_of, parse_error, trim_cr, Format, ParseErrorKind, Reader, Rest};
 use super::input::{self, Compression};
 use crate::qual::Qual;
 use crate::seq::{self, Comp};
@@ -49,7 +49,9 @@ pub struct RecInfo<'a> {
     /// the header without its `>` or `@`
     pub head: &'a [u8],
     /// bases: the sequence's bytes other than line breaks, spaces and
-    /// tabs ([`crate::seq::is_base`])
+    /// tabs ([`crate::seq::is_base`]); for FASTQ, the sequence line's
+    /// length (less a `\r` ending it), as long as the quality line, as
+    /// [`crate::Record::seq_len`] counts it
     pub len: u64,
     /// base composition, if [`Want::comp`] or [`Want::runs`] (else zeros)
     pub comp: &'a Comp,
@@ -646,8 +648,8 @@ fn fq_parse<E>(
             None if eof => (b.len(), b.len()),
             None => return Ok((r, FqStop::More)),
         };
-        let (sq, ql) = (&b[h + 1..s], &b[p + 1..q]);
-        if sq.len() - seq::count_byte(sq, b'\r') != ql.len() - seq::count_byte(ql, b'\r') {
+        // as the reader: a line is its bytes less a `\r` ending it
+        if trim_cr(&b[h + 1..s]).len() != trim_cr(&b[p + 1..q]).len() {
             return Ok((r, FqStop::Bad(FqBad::Lengths, r)));
         }
         let he = if h > r + 1 && b[h - 1] == b'\r' {
@@ -691,6 +693,8 @@ struct FqPart {
     head: Range<usize>,
     /// first sequence byte, in the chunk
     seq: usize,
+    /// the sequence line's length, less a `\r` ending it
+    len: u64,
     seg: Seg,
 }
 
@@ -722,6 +726,7 @@ fn fq_chunk(d: &[u8], ls: bool, want: Want) -> FqSum {
         recs.push(FqPart {
             head: at..heads.len(),
             seq: k + s.start,
+            len: trim_cr(&d[k + s.start..k + s.end]).len() as u64,
             seg,
         });
         if want.qual {
@@ -763,7 +768,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> FqMerger<F> {
             seg.add(&carry[s.clone()], want);
             f(&RecInfo {
                 head: &carry[h],
-                len: seg.bases,
+                len: trim_cr(&carry[s.clone()]).len() as u64,
                 comp: &seg.comp,
                 runs: &seg.runs,
                 offset: off + s.start as u64,
@@ -798,7 +803,7 @@ impl<F: FnMut(&RecInfo) -> Result<()>> Scan for FqMerger<F> {
             for (i, r) in c.recs.iter().enumerate() {
                 (self.f)(&RecInfo {
                     head: &c.heads[r.head.clone()],
-                    len: r.seg.bases,
+                    len: r.len,
                     comp: &r.seg.comp,
                     runs: &r.seg.runs,
                     offset: d_off + r.seq as u64,
@@ -1159,7 +1164,7 @@ where
             seg.add(rec.seq, want);
             f(&RecInfo {
                 head: rec.head,
-                len: seg.bases,
+                len: rec.seq_len() as u64,
                 comp: &seg.comp,
                 runs: &seg.runs,
                 offset: r.seq_offset(),
@@ -1172,13 +1177,21 @@ where
     let mut head = Vec::new();
     while let Some(fmt) = r.next_header(&mut head)? {
         let mut seg = Seg::default();
+        // a FASTQ sequence line's bytes, less a `\r` ending it
+        let (mut n, mut last) = (0u64, None);
         r.stream_seq(fmt, |c| {
             seg.add(c, want);
+            n += c.len() as u64;
+            last = c.last().copied().or(last);
             Ok(())
         })?;
+        let len = match fmt {
+            Format::Fasta => seg.bases,
+            Format::Fastq => n - (last == Some(b'\r')) as u64,
+        };
         f(&RecInfo {
             head: &head,
-            len: seg.bases,
+            len,
             comp: &seg.comp,
             runs: &seg.runs,
             offset: r.seq_offset(),
@@ -1528,6 +1541,12 @@ mod tests {
             ("@a\nACGT\n+\nIII\n", K::UnequalLengths, 0),
             ("@b\nACGT\n+\nIII\n", K::UnequalLengths, 11),
             ("@b\nACGT\nX\nIIII\n", K::NoSeparator, 11),
+            // a `\r` inside a line is part of it: only one ending a line
+            // goes with the line break (mmkt found the parallel parse
+            // dropping them all, so these passed there)
+            ("@b\nAC\rGT\n+\nIIII\n", K::UnequalLengths, 11),
+            ("@b\nACGT\n+\nII\rII\n", K::UnequalLengths, 11),
+            ("@b\nACGT\r\r\n+\nIIII\r\n", K::UnequalLengths, 11),
             ("@b\nACGT", K::Truncated, 11),
             ("@b\nACGT\n", K::Truncated, 11),
             ("@b\nACGT\n+", K::Truncated, 11),
@@ -1569,6 +1588,16 @@ mod tests {
                 }
             };
             assert_eq!(pe(e), want, "streaming, {text:?}");
+            let mut r = Reader::new(io::Cursor::new(data.clone()));
+            let mut head = Vec::new();
+            let e = loop {
+                match r.next_len(&mut head) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("{text:?} measured"),
+                    Err(e) => break e,
+                }
+            };
+            assert_eq!(pe(e), want, "next_len, {text:?}");
             for size in 1..data.len() + 1 {
                 for threads in [1, 3] {
                     let src: Box<dyn Read + Send> = Box::new(io::Cursor::new(data.clone()));
@@ -1664,6 +1693,80 @@ mod tests {
                 for known in [false, true] {
                     assert!(chunked_fq(data, Want::default(), size, known).is_err());
                 }
+            }
+        }
+    }
+
+    /// Every way of reading FASTQ gives a read the same length: its
+    /// sequence line less a `\r` ending it, as long as its quality line,
+    /// whatever else is in the line.
+    #[test]
+    fn fastq_lengths_agree_on_every_path() {
+        let data: &[u8] = b"@a\nACGT\n+\nIIII\n@b\r\nAC\r\n+\r\nII\r\n@c\nAC\rGT\n+\nII\rII\n@d\nAC GT\n+\nIIIII\n@e\nACGT\r\r\n+\nIIII\r\r\n@f\n\n+\n\n@g\nACG\t\n+\nIIII\n@last\nGT\r\n+\nII\r";
+        let want: Vec<u64> = vec![4, 2, 5, 5, 5, 0, 4, 2];
+        let mut r = Reader::new(io::Cursor::new(data.to_vec()));
+        let mut got = Vec::new();
+        while let Some(rec) = r.next().unwrap() {
+            assert_eq!(rec.seq.len(), rec.qual.unwrap().len());
+            got.push(rec.seq_len() as u64);
+        }
+        assert_eq!(got, want, "Reader::next");
+        let mut r = Reader::new(io::Cursor::new(data.to_vec()));
+        let (mut head, mut got) = (Vec::new(), Vec::new());
+        while let Some(n) = r.next_len(&mut head).unwrap() {
+            got.push(n);
+        }
+        assert_eq!(got, want, "next_len");
+        for w in [
+            Want::default(),
+            Want {
+                comp: true,
+                runs: true,
+                ..Want::default()
+            },
+            Want {
+                qual: true,
+                ..Want::default()
+            },
+        ] {
+            let serial: Vec<u64> = serial(data, w).iter().map(|r| r.1).collect();
+            assert_eq!(serial, want, "scan, sequential");
+            for size in 1..data.len() + 1 {
+                for known in [false, true] {
+                    let got: Vec<u64> = chunked_fq(data, w, size, known)
+                        .unwrap()
+                        .iter()
+                        .map(|r| r.1)
+                        .collect();
+                    assert_eq!(got, want, "scan, chunks of {size}");
+                }
+            }
+        }
+        for size in 1..data.len() + 1 {
+            for threads in [1, 3] {
+                let src: Box<dyn Read + Send> = Box::new(io::Cursor::new(data.to_vec()));
+                let mut got = Vec::new();
+                fastq_records_in(
+                    Rest::Stream(Vec::new(), Some(src)),
+                    0,
+                    threads,
+                    size,
+                    || (),
+                    Vec::new,
+                    |_, o: &mut Vec<u64>, r: &FqRec| {
+                        assert_eq!(r.seq.len(), r.qual.len());
+                        o.push(r.seq.len() as u64)
+                    },
+                    |o| {
+                        got.extend(o);
+                        Ok(true)
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    got, want,
+                    "fastq_records, chunks of {size}, {threads} threads"
+                );
             }
         }
     }
