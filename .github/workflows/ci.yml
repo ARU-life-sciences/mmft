@@ -72,9 +72,17 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      # A library's rust-version is a promise to the crates that use it, and they resolve their own
+      # dependencies, so pick the newest versions that support Rust 1.80 (as cargo 1.84+ does for
+      # them) instead of Cargo.lock's, some of which need 1.85 (jobserver, getrandom).
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pick dependency versions that support Rust 1.80
+        run: cargo update
+        env:
+          CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.80"
       - uses: Swatinem/rust-cache@v2
       - name: Check
-        run: cargo check --locked
+        run: cargo check
