@@ -148,7 +148,7 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
                 let spans = match flat::location(&f.location) {
                     Ok(s) => s,
                     Err(err) => {
-                        eprintln!("mmft features: {label}: {acc}: skipped {}: {err:#}", f.kind);
+                        mmio::log::warn!("{label}: {acc}: skipped {}: {err:#}", f.kind);
                         skipped += 1;
                         continue;
                     }
@@ -160,10 +160,7 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
                     } else {
                         format!("it runs past the end ({len} bases)")
                     };
-                    eprintln!(
-                        "mmft features: {label}: {acc}: skipped {} {}: {why}",
-                        f.kind, f.location
-                    );
+                    mmio::log::warn!("{label}: {acc}: skipped {} {}: {why}", f.kind, f.location);
                     skipped += 1;
                     continue;
                 }
@@ -246,10 +243,10 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
     })?;
     out.finish()?;
     if written == 0 {
-        eprintln!("mmft features: no features matched");
+        mmio::log::warn!("no features matched");
     }
     if skipped > 0 {
-        eprintln!("mmft features: {skipped} feature(s) skipped");
+        mmio::log::warn!("{skipped} feature(s) skipped");
     }
     Ok(())
 }

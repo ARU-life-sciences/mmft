@@ -167,8 +167,8 @@ pub fn load_if_fresh(fasta: impl AsRef<Path>) -> Result<Option<Fai>> {
     match fai_state(fasta)? {
         FaiState::Fresh(fai) => Ok(Some(fai)),
         FaiState::Stale => {
-            eprintln!(
-                "mmft: warning: ignoring {} (older than the FASTA); rebuild with `mmft faidx`",
+            mmio::log::warn!(
+                "ignoring {} (older than the FASTA); rebuild with `mmft faidx`",
                 fai_path(fasta).display()
             );
             Ok(None)

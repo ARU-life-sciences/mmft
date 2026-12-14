@@ -93,6 +93,7 @@ pub struct MergeArgs {
     #[command(flatten)]
     pub input: Files,
     /// Print each record's name and 1-based start in the merged sequence to stderr
+    /// (with --quiet, without the start line and summary there)
     #[arg(short = 't', long)]
     pub track: bool,
     /// Number of Ns to insert between records
@@ -377,7 +378,7 @@ fn sample_pairs(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
                 },
             )?;
             if i < n {
-                eprintln!("mmft sample: {lab} has only {i} pairs; all kept");
+                mmio::log::warn!("{lab} has only {i} pairs; all kept");
             }
             kept.sort_unstable_by_key(|x| x.0);
             for (_, t) in &kept {
@@ -435,7 +436,7 @@ fn pick_size(lens: &[u64], target: u64, rng: &mut Rng, lab: &str) -> Vec<bool> {
     let total: u64 = lens.iter().sum();
     let mut keep = vec![false; lens.len()];
     if total <= target {
-        eprintln!("mmft sample: {lab} has only {total} bases; all kept");
+        mmio::log::warn!("{lab} has only {total} bases; all kept");
         keep.iter_mut().for_each(|k| *k = true);
     } else {
         let mut idx: Vec<u32> = (0..lens.len() as u32).collect();
@@ -536,7 +537,7 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
                     },
                 )?;
                 if i < n {
-                    eprintln!("mmft sample: {lab} has only {i} records; all kept");
+                    mmio::log::warn!("{lab} has only {i} records; all kept");
                 }
                 kept.sort_unstable_by_key(|x| x.0);
                 for (_, t) in &kept {
@@ -560,7 +561,7 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
                 i += 1;
             }
             if i < n {
-                eprintln!("mmft sample: {lab} has only {i} records; all kept");
+                mmio::log::warn!("{lab} has only {i} records; all kept");
             }
             res.sort_unstable_by_key(|x| x.0);
             let mut buf = Vec::new();
@@ -764,7 +765,7 @@ pub fn dedup(ctx: &Ctx, a: &DedupArgs) -> Result<()> {
         Ok(())
     })?;
     out.finish()?;
-    eprintln!("mmft dedup: dropped {dropped} duplicate record(s)");
+    mmio::log::step!("dropped {dropped} duplicate record(s)");
     Ok(())
 }
 
@@ -960,7 +961,7 @@ pub fn split(ctx: &Ctx, a: &SplitArgs) -> Result<()> {
             o.finish()?;
         }
     }
-    eprintln!("mmft split: wrote {files} file(s) to {}", a.dir.display());
+    mmio::log::step!("wrote {files} file(s) to {}", a.dir.display());
     Ok(())
 }
 

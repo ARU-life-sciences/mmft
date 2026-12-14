@@ -1,5 +1,6 @@
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use mmft::cmd;
+use mmio::log::{self, Level};
 use std::path::PathBuf;
 
 const ABOUT: &str = "mmft: a minimal, fast FASTA toolkit.
@@ -9,7 +10,11 @@ plain, gzip or BGZF (detected from the bytes, not the name). BGZF is decompresse
 on several threads. FASTQ in gives FASTQ out from record commands. Commands that only need names or lengths use a fresh .fai index if one
 exists, and `extract` seeks through .fai/.gzi indexes instead of reading the
 whole file. Tables are tab-separated; coordinates in regions are 1-based
-inclusive, and BED output is 0-based half-open.";
+inclusive, and BED output is 0-based half-open.
+
+stderr is the run log: a start line, reports and warnings, then a summary with
+wall time, CPU time and peak memory. --quiet (or MM_LOG=quiet) leaves only
+warnings and errors.";
 
 const EXAMPLES: &str = "\
 Examples:
@@ -64,6 +69,18 @@ struct Cli {
     /// Ignore .fai/.gzi indexes even when present and fresh
     #[arg(long, global = true)]
     no_index: bool,
+
+    /// More on stderr: details, or with --verbose --verbose debug lines too [default: $MM_LOG, else normal]
+    #[arg(long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+
+    /// Only warnings and errors on stderr: no start line, steps or summary
+    #[arg(long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
+
+    /// Also write the run log, with clock times and at the debug level, to FILE
+    #[arg(long = "log", global = true, value_name = "FILE")]
+    log: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -161,12 +178,30 @@ enum Cmd {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let threads = cli
+        .threads
+        .unwrap_or_else(mmft::util::default_threads)
+        .max(1);
+    // stderr: the start line now, the summary when `run` ends (mmio's run log)
+    let (name, sub) = matches.subcommand().expect("clap requires a subcommand");
+    let inputs = input_files(name, sub);
+    let run = log::init(
+        log::config!()
+            .command(name)
+            .level(Level::from_flags(cli.verbose, cli.quiet))
+            .log_file(cli.log.as_deref())
+            .threads(threads)
+            .data_to_stdout(cli.output.is_none())
+            .inputs(&inputs),
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("mmft: error: --log: {e}");
+        std::process::exit(1)
+    });
     let ctx = cmd::Ctx {
-        threads: cli
-            .threads
-            .unwrap_or_else(mmft::util::default_threads)
-            .max(1),
+        threads,
         output: cli.output,
         no_index: cli.no_index,
     };
@@ -213,16 +248,33 @@ fn main() {
         Cmd::Telomere(a) => motif::telomere(&ctx, a),
         Cmd::Skew(a) => motif::skew(&ctx, a),
     };
-    if let Err(e) = res {
+    match res {
+        Ok(()) => drop(run), // "mmft done in ..."
         // `mmft ... | head` closing the pipe early is not an error
-        let broken_pipe = e.chain().any(|c| {
-            c.downcast_ref::<std::io::Error>()
-                .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
-        });
-        if broken_pipe {
-            std::process::exit(0);
-        }
-        eprintln!("mmft: error: {e:#}");
-        std::process::exit(1);
+        Err(e) if is_broken_pipe(&e) => run.exit(0),
+        // "mmft failed after ...", then "mmft: error: ..."; exit status 1
+        Err(e) => run.fail(e),
     }
+}
+
+fn is_broken_pipe(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+    })
+}
+
+/// The command's input files, for the start line and the run log: those of
+/// its positional arguments that name files, or `-` (stdin).
+fn input_files(name: &str, sub: &clap::ArgMatches) -> Vec<PathBuf> {
+    let cmd = Cli::command();
+    let Some(c) = cmd.find_subcommand(name) else {
+        return Vec::new();
+    };
+    c.get_positionals()
+        .filter_map(|a| sub.try_get_raw(a.get_id().as_str()).ok().flatten())
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|p| p.as_os_str() == "-" || p.is_file())
+        .collect()
 }

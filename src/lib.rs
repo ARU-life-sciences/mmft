@@ -230,6 +230,10 @@
 //! change in any release.
 
 #![warn(missing_docs)]
+// `as_chunks` (Rust 1.88) could replace the kernels' fixed-size
+// `chunks_exact` loops; they are tuned and benchmarked as they are, so that
+// waits for a measured change.
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 #[cfg(feature = "cli")]
 #[doc(hidden)]

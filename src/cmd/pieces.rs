@@ -376,7 +376,7 @@ pub fn wrap_piece(
                 col = 0;
             }
         }
-        if last && total % width as u64 != 0 {
+        if last && !total.is_multiple_of(width as u64) {
             dst.push(b'\n');
         }
     } else {

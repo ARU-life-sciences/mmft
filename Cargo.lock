@@ -257,6 +257,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-io"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5548614b2567b826ea2dd3a22c27a34e0b1a98eecfa3520cfa361e9a77503e1"
+dependencies = [
+ "libc",
+ "libdeflater",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "mmft"
 version = "0.7.1"
 dependencies = [
@@ -267,6 +278,7 @@ dependencies = [
  "libdeflater",
  "memchr",
  "memmap2",
+ "mm-io",
  "regex",
  "xxhash-rust",
  "zstd",

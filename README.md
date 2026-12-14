@@ -166,6 +166,20 @@ Options shared by every command:
 - `-o FILE` writes there instead of stdout; a name ending `.gz` or `.bgz`
   gives BGZF.
 - `--no-index` ignores `.fai`/`.gzi` files.
+- `--quiet`, `--verbose` and `--log FILE` set what goes to stderr (below).
+
+stderr is the run log, as in the other mm* tools (mm-io's conventions):
+stdout stays data. A run starts with a line giving the command, its start
+time (UTC), the threads and the input files with their sizes, and ends with
+a summary of its wall time, CPU time and peak memory, which is the number to
+size an LSF job's memory from. In between are reports (`mmft [0:00:00]
+dropped 3 duplicate record(s)`) and warnings (`mmft: warning: ...`); an
+error comes after the summary as `mmft: error: ...`, with exit status 1.
+`--quiet` (or `MM_LOG=quiet`) leaves only warnings and errors: use it when a
+script reads stderr, as for the tables `rotate -t` and `merge -t` print there. `--verbose` adds details, and
+`--log FILE` writes everything, with clock times, to FILE, starting with the
+mm-io provenance record. The flags are long only: `-v` and `-q` keep their
+meanings (`grep -v`, `trim -q`).
 
 ## Conventions
 
@@ -310,7 +324,8 @@ one chromosome is read on all of them; `mmft::scan`
 summarises every record (length, composition, N runs) on all threads;
 `Indexed` reads regions such as `chr1:1001-2000` through `.fai`/`.gzi`, and
 `io::bgzf::RandomReader` reads BGZF by the virtual offsets of a tabix or CSI
-index; `Out` writes FASTA, FASTQ or BGZF; `seq`, `translate` and `Dust` hold
+index; `Out` writes FASTA, FASTQ or BGZF (BGZF with mm-io's parallel writer,
+`mmio::bgzf`); `seq`, `translate` and `Dust` hold
 the sequence kernels. Malformed input is a `ParseError` (what and where)
 inside the `anyhow::Error`. Paths can be given as strings, `&Path` or
 `PathBuf`, with `-` for stdin; every `threads` argument takes 0 for the default.

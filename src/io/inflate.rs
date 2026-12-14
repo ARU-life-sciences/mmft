@@ -293,9 +293,7 @@ impl std::error::Error for Trailing {}
 
 /// The warning for [`Trailing`] bytes, as gzip gives it.
 pub(crate) fn warn_trailing(n: u64) {
-    eprintln!(
-        "mmft: warning: ignored {n} bytes after the last gzip member (not gzip data), as gzip does"
-    );
+    mmio::log::warn!("ignored {n} bytes after the last gzip member (not gzip data), as gzip does");
 }
 
 /// Decodes from any bit where a deflate block starts; see the module docs.
@@ -807,7 +805,7 @@ pub(crate) mod tests {
                         v.push(b);
                     }
                 }
-                1 => v.extend(std::iter::repeat(b'N').take((rnd() % 2000) as usize)),
+                1 => v.extend(std::iter::repeat_n(b'N', (rnd() % 2000) as usize)),
                 2 => v.extend_from_slice(b"\n>seq\n"),
                 _ => {
                     for _ in 0..60 {

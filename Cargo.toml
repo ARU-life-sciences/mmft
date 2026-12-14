@@ -9,7 +9,7 @@ keywords = ["fasta", "fastq", "bioinformatics", "genomics", "parser"]
 categories = ["command-line-utilities", "science", "parser-implementations"]
 documentation = "https://docs.rs/mmft"
 repository = "https://github.com/ARU-life-sciences/mmft"
-rust-version = "1.80"
+rust-version = "1.88"
 # all that goes to crates.io, whatever else is in the working tree
 include = ["/src", "/tests", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
@@ -21,6 +21,8 @@ itoa = "1.0"
 libdeflater = "1.25"
 memchr = "2.7"
 memmap2 = "0.9"
+# the mm* family's shared conventions: the parallel BGZF writer (mmio::bgzf) and run logging (mmio::log)
+mm-io = { version = "0.2", features = ["bgzf"] }
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-perl"], optional = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"], optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }

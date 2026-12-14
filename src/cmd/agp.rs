@@ -237,7 +237,7 @@ fn write_object(
 ) -> std::io::Result<()> {
     let name = String::from_utf8_lossy(id);
     if len == 0 {
-        eprintln!("mmft: warning: {name} is empty; AGP can't describe it, left out");
+        mmio::log::warn!("{name} is empty; AGP can't describe it, left out");
         return Ok(());
     }
     let mut part = 0u64;
@@ -291,17 +291,17 @@ fn write_object(
     }
     match (gaps.first(), gaps.last()) {
         (Some(&(0, e)), _) if e == len => {
-            eprintln!("mmft: warning: {name} is all N; its AGP is a single gap line")
+            mmio::log::warn!("{name} is all N; its AGP is a single gap line")
         }
         (Some(&(0, e)), Some(&(_, end))) => {
-            eprintln!(
-                "mmft: warning: {name} starts with {e} Ns{}; AGP objects should not start or end \
+            mmio::log::warn!(
+                "{name} starts with {e} Ns{}; AGP objects should not start or end \
                  with a gap",
                 if end == len { " and ends with Ns" } else { "" }
             )
         }
-        (_, Some(&(s, e))) if e == len => eprintln!(
-            "mmft: warning: {name} ends with {} Ns; AGP objects should not start or end with a gap",
+        (_, Some(&(s, e))) if e == len => mmio::log::warn!(
+            "{name} ends with {} Ns; AGP objects should not start or end with a gap",
             e - s
         ),
         _ => {}
@@ -1050,7 +1050,7 @@ fn check(ctx: &Ctx, a: &AgpArgs, agp: &Path) -> Result<()> {
         objs.len()
     );
     if probs.is_empty() {
-        eprintln!("{what}: no problems");
+        mmio::log::step!("{what}: no problems");
         Ok(())
     } else {
         bail!("{what}: {} problem(s)", probs.len())

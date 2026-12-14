@@ -47,23 +47,20 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
-use libdeflater::{CompressionLvl, Compressor, Decompressor};
+use libdeflater::Decompressor;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 /// Blocks handed to one worker at a time (~2 MiB uncompressed).
 const BLOCKS_PER_JOB: usize = 32;
 /// Most inflate threads a [`ParReader`] uses: one reader takes the data at
 /// about what 4 threads inflate (2.5 GB/s), so more only cost memory.
 pub const MAX_READER_THREADS: usize = 8;
-/// Max uncompressed payload per BGZF block (same as htslib).
-const BLOCK_DATA: usize = 0xff00;
 /// The 28-byte empty block htslib writes as an end-of-file marker.
 pub const EOF_BLOCK: [u8; 28] = [
     0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
@@ -273,7 +270,7 @@ impl EndNote {
         }
         if self.no_eof_marker {
             // like htslib: data may be cut off at a block boundary
-            eprintln!("mmft: warning: BGZF input has no end-of-file marker; it may be truncated");
+            mmio::log::warn!("BGZF input has no end-of-file marker; it may be truncated");
         }
     }
 }
@@ -1009,200 +1006,57 @@ impl RandomReader {
 
 /// Parallel BGZF compressor: a [`Write`]. Bytes written are cut into
 /// 0xff00-byte blocks, compressed by worker threads and written in order by
-/// a writer thread.
+/// a writer thread; the output is the same for any number of threads and
+/// however the data is split into writes.
+///
+/// This is the mm* tools' shared writer, [`mmio::bgzf::ParWriter`], with
+/// mmft's signature; its output is byte-identical to the writer mmft had
+/// up to 0.7.1.
 ///
 /// Call [`ParWriter::finish`] at the end: it writes the last block and the
 /// EOF marker, and reports write errors. Dropping a `ParWriter` without it
 /// still writes everything (ignoring errors) but leaves out the EOF marker,
 /// so htslib reports the file as possibly truncated: an unfinished file
-/// doesn't pass for a complete one.
-pub struct ParWriter {
-    buf: Vec<u8>,
-    seq: u64,
-    tx: Option<SyncSender<(u64, Vec<u8>)>>,
-    writer: Option<JoinHandle<io::Result<()>>>,
-    workers: Vec<JoinHandle<()>>,
-    /// `finish` was called: the writer thread ends the file with the EOF block
-    complete: Arc<AtomicBool>,
-}
+/// doesn't pass for a complete one. Writing after `finish` is an error.
+#[derive(Debug)]
+pub struct ParWriter(mmio::bgzf::ParWriter);
 
 impl ParWriter {
     /// Compresses into `inner` on `threads` threads (0 for
     /// [`crate::default_threads`]) at libdeflate `level` (0-12; anything
     /// else means 6, the default).
     pub fn new(inner: Box<dyn Write + Send>, threads: usize, level: i32) -> Self {
-        let threads = crate::util::threads_or_default(threads);
-        let lvl = CompressionLvl::new(level).unwrap_or_default();
-        let (tx, rx) = sync_channel::<(u64, Vec<u8>)>(threads * 2);
-        let rx = Arc::new(Mutex::new(rx));
-        let (out_tx, out_rx) = sync_channel::<(u64, io::Result<Vec<u8>>)>(threads * 4);
-        let mut workers = Vec::new();
-        for _ in 0..threads {
-            let rx = Arc::clone(&rx);
-            let out_tx = out_tx.clone();
-            workers.push(thread::spawn(move || {
-                let mut c = Compressor::new(lvl);
-                loop {
-                    let job = { rx.lock().unwrap().recv() };
-                    let Ok((seq, raw)) = job else { break };
-                    let mut out = Vec::with_capacity(raw.len() / 3 + 1024);
-                    let mut res = Ok(());
-                    for chunk in raw.chunks(BLOCK_DATA) {
-                        if let Err(e) = compress_block(&mut c, chunk, &mut out) {
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                    if out_tx.send((seq, res.map(|_| out))).is_err() {
-                        break;
-                    }
-                }
-            }));
-        }
-        drop(out_tx);
-        let complete = Arc::new(AtomicBool::new(false));
-        let done = Arc::clone(&complete);
-        let writer = thread::spawn(move || -> io::Result<()> {
-            let mut inner = inner;
-            let mut pending = BTreeMap::new();
-            let mut next = 0u64;
-            while let Ok((seq, r)) = out_rx.recv() {
-                pending.insert(seq, r);
-                while let Some(r) = pending.remove(&next) {
-                    inner.write_all(&r?)?;
-                    next += 1;
-                }
-            }
-            if done.load(Ordering::Acquire) {
-                inner.write_all(&EOF_BLOCK)?;
-            }
-            inner.flush()
-        });
-        ParWriter {
-            buf: Vec::with_capacity(BLOCK_DATA * BLOCKS_PER_JOB),
-            seq: 0,
-            tx: Some(tx),
-            writer: Some(writer),
-            workers,
-            complete,
-        }
+        let level = u32::try_from(level)
+            .ok()
+            .filter(|&l| l <= mmio::bgzf::MAX_LEVEL)
+            .unwrap_or(mmio::bgzf::DEFAULT_LEVEL);
+        ParWriter(mmio::bgzf::ParWriter::new(inner, threads, level))
     }
 
-    fn send(&mut self) -> io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
-        }
-        let raw = std::mem::replace(
-            &mut self.buf,
-            Vec::with_capacity(BLOCK_DATA * BLOCKS_PER_JOB),
-        );
-        let tx = self.tx.as_ref().unwrap();
-        if tx.send((self.seq, raw)).is_err() {
-            return self.finish_err();
-        }
-        self.seq += 1;
-        Ok(())
-    }
-
-    fn finish_err(&mut self) -> io::Result<()> {
-        self.tx = None;
-        match self.writer.take().map(|w| w.join()) {
-            Some(Ok(Err(e))) => Err(e),
-            _ => Err(io::Error::other("BGZF writer thread failed")),
-        }
-    }
-
-    /// Flushes everything, writes the EOF marker and waits for the writer.
-    pub fn finish(&mut self) -> io::Result<()> {
-        self.complete.store(true, Ordering::Release);
-        self.close()
-    }
-
-    /// Sends the last job, closes the pipeline and waits until everything
+    /// Writes the last block and the EOF marker, and waits until everything
     /// is written.
-    fn close(&mut self) -> io::Result<()> {
-        self.send()?;
-        self.tx = None;
-        for w in self.workers.drain(..) {
-            let _ = w.join();
-        }
-        match self.writer.take() {
-            Some(w) => w
-                .join()
-                .unwrap_or_else(|_| Err(io::Error::other("BGZF writer thread panicked"))),
-            None => Ok(()),
-        }
-    }
-}
-
-pub(crate) fn compress_block(c: &mut Compressor, raw: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-    let bound = c.deflate_compress_bound(raw.len());
-    let start = out.len();
-    out.resize(start + 18 + bound + 8, 0);
-    let n = c
-        .deflate_compress(raw, &mut out[start + 18..start + 18 + bound])
-        .map_err(|_| io::Error::other("deflate failed"))?;
-    let total = 18 + n + 8;
-    if total > 65536 {
-        return Err(io::Error::other("BGZF block overflow"));
-    }
-    let hdr: [u8; 18] = [
-        0x1f,
-        0x8b,
-        8,
-        4,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0xff,
-        6,
-        0,
-        b'B',
-        b'C',
-        2,
-        0,
-        ((total - 1) & 0xff) as u8,
-        ((total - 1) >> 8) as u8,
-    ];
-    out[start..start + 18].copy_from_slice(&hdr);
-    let f = start + 18 + n;
-    out[f..f + 4].copy_from_slice(&libdeflater::crc32(raw).to_le_bytes());
-    out[f + 4..f + 8].copy_from_slice(&(raw.len() as u32).to_le_bytes());
-    out.truncate(f + 8);
-    Ok(())
-}
-
-impl Drop for ParWriter {
-    fn drop(&mut self) {
-        // not finished (and not failed): write the rest, without the EOF block
-        if self.writer.is_some() {
-            let _ = self.close();
-        }
+    pub fn finish(&mut self) -> io::Result<()> {
+        self.0.finish()
     }
 }
 
 impl Write for ParWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let cap = BLOCK_DATA * BLOCKS_PER_JOB;
-        let room = cap - self.buf.len();
-        let n = data.len().min(room);
-        self.buf.extend_from_slice(&data[..n]);
-        if self.buf.len() == cap {
-            self.send()?;
-        }
-        Ok(n)
+        self.0.write(data)
     }
 
+    /// Does nothing (see [`mmio::bgzf::ParWriter`]): a flush in mid-block
+    /// would make the output depend on when the caller flushed.
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+        self.0.flush()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mmio::bgzf::BLOCK_DATA;
+    use std::sync::atomic::Ordering;
 
     fn bgzf_of(data: &[u8]) -> Vec<u8> {
         // tests run in parallel: a file of their own each
@@ -1396,10 +1250,10 @@ mod tests {
     /// BGZF blocks holding `data` cut at `sizes` (0 makes an empty block),
     /// without an EOF marker.
     fn blocks_of(data: &[u8], sizes: &[usize]) -> Vec<u8> {
-        let mut c = Compressor::new(CompressionLvl::default());
+        let mut c = mmio::bgzf::Compressor::new(mmio::bgzf::DEFAULT_LEVEL);
         let (mut z, mut at) = (Vec::new(), 0);
         for &n in sizes {
-            compress_block(&mut c, &data[at..at + n], &mut z).unwrap();
+            c.block(&data[at..at + n], &mut z);
             at += n;
         }
         assert_eq!(at, data.len());

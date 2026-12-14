@@ -517,13 +517,13 @@ fn run(ctx: &Ctx, input: &Files, job: &Job) -> Result<()> {
     })?;
     if let Source::Bed(m) = &job.src {
         if clipped > 0 {
-            eprintln!(
-                "mmft: warning: {clipped} BED region(s) run past the end of their sequence; masked to the end"
+            mmio::log::warn!(
+                "{clipped} BED region(s) run past the end of their sequence; masked to the end"
             );
         }
         let missing = m.keys().filter(|k| !seen.contains(*k)).count();
         if missing > 0 {
-            eprintln!("mmft: warning: {missing} sequence(s) in the BED are not in the input");
+            mmio::log::warn!("{missing} sequence(s) in the BED are not in the input");
         }
     }
     Ok(out.finish()?)

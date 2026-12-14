@@ -1,5 +1,36 @@
 # Changelog
 
+## Unreleased
+
+- stderr is now the run log shared by the mm* tools (mm-io's `mmio::log`): a
+  start line (command, start time in UTC, threads, inputs and their sizes),
+  then reports and warnings, then a summary with wall time, CPU time and peak
+  memory (`mmft done in 0.3s · CPU 0.3s (1.0 cores) · peak memory 13.3 MB`),
+  or on an error `mmft failed after ...` followed by `mmft: error: ...`.
+  New global flags `--quiet` (warnings and errors only: no start line,
+  reports or summary), `--verbose` and `--log FILE` (everything with clock times, after
+  the provenance record); `MM_LOG=quiet|verbose|debug` sets the level when
+  no flag is given. They are long only, so `grep -v` and `trim -q` keep
+  their meanings.
+- Warnings keep their texts. Reports are now steps, `mmft [0:00:00] dropped
+  1 duplicate record(s)` where it was `mmft dedup: dropped 1 duplicate
+  record(s)` (`dedup`, `split`, `faidx`, `rename`, `agp -c`), and the notes
+  of `features`, `sample` and `rotate` are warnings, `mmft: warning: ...`.
+  stdout and every output file are unchanged (56 commands compared with
+  0.7.1, byte for byte). The tables of `rotate -t` and `merge -t` are still
+  on stderr, between the start line and the summary; `--quiet` leaves them
+  alone there with any warnings.
+- BGZF output (`-o x.gz`, `Out`, `io::bgzf::ParWriter`) is written by mm-io's
+  parallel writer, `mmio::bgzf`, which was mmft's: byte-identical output
+  (checked at levels 0 to 12, 1 and 3 threads), 9-25% faster at level 1 on
+  FASTQ in mm-io's benchmark, and writing after `finish` is an error rather than a panic.
+  `io::bgzf::ParWriter` keeps its signature. `default_threads` is
+  `mmio::default_threads`, the same rule.
+- New dependency: mm-io 0.2 (with its `bgzf` feature), for the library too.
+- The minimum Rust version is now 1.88 (was 1.80), as for the other mm*
+  crates, so that mmft can use mm-io. The CI job that builds with the
+  minimum version checks 1.88.
+
 ## 0.7.1 (Wardia)
 
 The `mmft` command is unchanged.

@@ -291,6 +291,7 @@ pub struct RotateArgs {
     #[arg(short = 'f', long, value_name = "FILE")]
     pub file: Option<PathBuf>,
     /// Print ID, new first base, strand and length of each sequence to stderr
+    /// (with --quiet, without the start line and summary there)
     #[arg(short = 't', long)]
     pub track: bool,
     #[command(flatten)]
@@ -1035,7 +1036,7 @@ pub fn rename(ctx: &Ctx, a: &RenameArgs) -> Result<()> {
         Ok(())
     })?;
     if map.is_some() && unmapped > 0 {
-        eprintln!("mmft rename: {unmapped} record(s) not in the map kept their IDs");
+        mmio::log::step!("{unmapped} record(s) not in the map kept their IDs");
     }
     Ok(out.finish()?)
 }
@@ -1152,7 +1153,7 @@ fn first_match(cls: &mut Vec<u8>, pats: &[Vec<u8>]) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize)> = None;
     seq::motif_scan(cls, n, pats, |k, j, bits| {
         let i = j + bits.trailing_zeros() as usize;
-        if i < len && best.map_or(true, |b| (i, k) < b) {
+        if i < len && best.is_none_or(|b| (i, k) < b) {
             best = Some((i, k));
         }
     });
@@ -1272,7 +1273,7 @@ pub fn rotate(ctx: &Ctx, a: &RotateArgs) -> Result<()> {
         } else {
             "were not in the start file"
         };
-        eprintln!("mmft rotate: {missed} of {n} sequence(s) {why}; written unchanged");
+        mmio::log::warn!("{missed} of {n} sequence(s) {why}; written unchanged");
     }
     Ok(())
 }

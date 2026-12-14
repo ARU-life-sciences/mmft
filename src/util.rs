@@ -5,16 +5,9 @@ use std::cmp::Ordering;
 
 /// Default worker threads: the LSF allocation inside an LSF job
 /// (`LSB_DJOB_NUMPROC`), else the available cores, at most 8.
+/// The same for every mm* tool: [`mmio::default_threads`].
 pub fn default_threads() -> usize {
-    if let Some(n) = std::env::var("LSB_DJOB_NUMPROC")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-    {
-        return n.max(1);
-    }
-    std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(1)
+    mmio::default_threads()
 }
 
 /// None for `-` (stdin or stdout), else `p`: how every path argument in

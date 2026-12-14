@@ -373,13 +373,13 @@ pub(crate) fn cut(seq: &[u8], s: u64, e: u64, out: &mut Vec<u8>) {
 fn range_warning(req: &Req, len: u64) -> String {
     if req.end == Some(req.start) {
         return format!(
-            "mmft: warning: zero-length region at {}:{} (0-based) skipped",
+            "zero-length region at {}:{} (0-based) skipped",
             String::from_utf8_lossy(&req.name),
             req.start
         );
     }
     format!(
-        "mmft: warning: region {}:{}-{} is outside {} (length {len}); skipped",
+        "region {}:{}-{} is outside {} (length {len}); skipped",
         String::from_utf8_lossy(&req.name),
         req.start + 1,
         req.end.map(|e| e.to_string()).unwrap_or_default(),
@@ -582,7 +582,7 @@ fn run_indexed(
         |r| {
             let (text, warnings) = r?;
             for w in warnings {
-                eprintln!("{w}");
+                mmio::log::warn!("{w}");
             }
             Ok(out.put(&text)?)
         },
@@ -719,7 +719,7 @@ fn run_stream(
                 continue;
             }
             match cut_record(&q, rec.id(), &buf, rec.qual, width, o) {
-                None => eprintln!("{}", range_warning(&q, len)),
+                None => mmio::log::warn!("{}", range_warning(&q, len)),
                 p => slots[i] = p,
             }
         }
@@ -802,9 +802,9 @@ pub fn faidx(ctx: &Ctx, a: &FaidxArgs) -> Result<()> {
         );
         crate::io::bgzf::write_gzi(&mut w, &blocks)?;
         w.flush()?;
-        eprintln!("mmft faidx: wrote {} and {}", fp.display(), gp.display());
+        mmio::log::step!("wrote {} and {}", fp.display(), gp.display());
     } else {
-        eprintln!("mmft faidx: wrote {}", fp.display());
+        mmio::log::step!("wrote {}", fp.display());
     }
     Ok(())
 }

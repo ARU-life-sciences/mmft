@@ -907,8 +907,8 @@ pub fn run<R: Read>(
         .with_context(|| format!("reading {label}"))?;
     let g = Gff::parse(text, label)?;
     if let Some(first) = g.backwards.first() {
-        eprintln!(
-            "mmft features: {label}: left out {} line(s) whose start is after their end (first: line {first})",
+        mmio::log::warn!(
+            "{label}: left out {} line(s) whose start is after their end (first: line {first})",
             g.backwards.len()
         );
     }
@@ -1094,17 +1094,17 @@ pub fn run<R: Read>(
     let mut gone: Vec<(u32, u64)> = gone.into_iter().collect();
     gone.sort();
     for (s, n) in gone {
-        eprintln!(
-            "mmft features: {label}: skipped {n} feature(s) on {}: not in the genome",
+        mmio::log::warn!(
+            "{label}: skipped {n} feature(s) on {}: not in the genome",
             g.seqs.str(s)
         );
         skipped += n;
     }
     for p in past.iter().take(5) {
-        eprintln!("mmft features: {label}: skipped {p}");
+        mmio::log::warn!("{label}: skipped {p}");
     }
     if past.len() > 5 {
-        eprintln!("mmft features: {label}: ... and {} more", past.len() - 5);
+        mmio::log::warn!("{label}: ... and {} more", past.len() - 5);
     }
     skipped += past.len() as u64;
     Ok((written, skipped))

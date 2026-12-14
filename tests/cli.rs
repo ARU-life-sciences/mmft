@@ -450,7 +450,8 @@ fn rotate_and_circular_locate() {
         ok(&["rotate", "-p", "4", p(&f)]),
         ">c x\nAAACCCGAATTC\n>e\nCCCC\n"
     );
-    let (out, err, success) = run(&["rotate", "-m", "GAATTC", "-t", p(&f)]);
+    // the moves go to stderr: alone there (but for warnings) with --quiet
+    let (out, err, success) = run(&["--quiet", "rotate", "-m", "GAATTC", "-t", p(&f)]);
     assert!(success);
     assert_eq!(out, ">c x\nGAATTCAAACCC\n>e\nCCCC\n");
     assert!(err.starts_with("c\t10\t+\t12\ne\t1\t+\t4\n"), "{err}");
@@ -1110,7 +1111,10 @@ fn pairs_across_chunks_any_threads() {
         let one = ok(&[&["-j", "1"], args, &[p(&il)]].concat());
         let four = ok(&[&["-j", "4"], args, &[p(&il)]].concat());
         assert!(one == four, "{args:?}");
-        assert!(!one.is_empty() && one.lines().count() % 8 == 0, "{args:?}");
+        assert!(
+            !one.is_empty() && one.lines().count().is_multiple_of(8),
+            "{args:?}"
+        );
     }
 }
 
@@ -1349,7 +1353,8 @@ fn bgzf_with_other_members_garbage_or_cuts() {
     let mixed = d.join("mixed.fa.gz");
     fs::write(&mixed, [&z[..], &flate_like_gzip(b.as_bytes())].concat()).unwrap();
     for j in ["1", "4"] {
-        let (out, err, success) = run(&["seq", "-j", j, p(&mixed)]);
+        // no warnings (stderr has only warnings and errors with --quiet)
+        let (out, err, success) = run(&["--quiet", "seq", "-j", j, p(&mixed)]);
         assert!(success && err.is_empty(), "-j {j}: {err}");
         assert_eq!(out, format!("{a}{b}"));
         assert_eq!(
@@ -1388,4 +1393,93 @@ fn bgzf_with_other_members_garbage_or_cuts() {
             "-j {j}: {err}"
         );
     }
+}
+
+/// `mmft ARGS` with no MM_* settings from the caller's environment, plus `env`.
+fn run_env(args: &[&str], env: &[(&str, &str)]) -> (String, String, bool) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_mmft"));
+    c.args(args)
+        .env_remove("MM_LOG")
+        .env_remove("MM_NO_PROVENANCE")
+        .env_remove("MM_PROGRESS");
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let o = c.stdin(Stdio::null()).output().unwrap();
+    (
+        String::from_utf8(o.stdout).unwrap(),
+        String::from_utf8(o.stderr).unwrap(),
+        o.status.success(),
+    )
+}
+
+#[test]
+fn run_log_on_stderr() {
+    let (d, f) = fixture("runlog");
+    let start = format!("mmft {} len · started ", env!("CARGO_PKG_VERSION"));
+    // a start line naming the command, threads and input; the data on
+    // stdout as ever; then the summary
+    let (out, err, success) = run_env(&["-j", "3", "len", p(&f)], &[]);
+    assert!(success);
+    assert_eq!(out, "s1\t20\ns2\t16\ns3\t9\ns1dup\t20\n");
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(lines[0].starts_with(&start), "{err}");
+    assert!(
+        lines[0].contains(" · 3 threads · ")
+            && lines[0].contains(&format!("t.fa ({} B)", FA.len())),
+        "{err}"
+    );
+    assert!(lines[1].starts_with("mmft done in "), "{err}");
+    // a report is a step
+    let (_, err, _) = run_env(&["dedup", p(&f)], &[]);
+    assert!(
+        err.contains("\nmmft [0:00:00] dropped 1 duplicate record(s)\n"),
+        "{err}"
+    );
+    // --quiet or MM_LOG=quiet: nothing for a run that succeeds; a flag wins
+    // over MM_LOG
+    for (args, env) in [
+        (vec!["--quiet", "dedup"], vec![]),
+        (vec!["dedup"], vec![("MM_LOG", "quiet")]),
+    ] {
+        let (_, err, success) = run_env(&[&args[..], &[p(&f)]].concat(), &env);
+        assert!(success && err.is_empty(), "{args:?} {env:?}: {err}");
+    }
+    let (_, err, _) = run_env(&["--verbose", "len", p(&f)], &[("MM_LOG", "quiet")]);
+    assert!(err.starts_with(&start), "{err}");
+    // warnings and failures show at every level, with their texts
+    let bed = d.join("x.bed");
+    fs::write(&bed, "zz\t0\t5\n").unwrap();
+    let (_, err, success) = run_env(&["--quiet", "mask", "-b", p(&bed), p(&f)], &[]);
+    assert!(success);
+    assert_eq!(
+        err,
+        "mmft: warning: 1 sequence(s) in the BED are not in the input\n"
+    );
+    let (_, err, success) = run_env(&["--quiet", "extract", p(&f), "nope"], &[]);
+    assert!(!success);
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert!(lines[0].starts_with("mmft failed after "), "{err}");
+    assert_eq!(
+        lines[1],
+        "mmft: error: 1 sequence name(s) not in the file: nope"
+    );
+    // --log FILE: the provenance record, then every line with clock times
+    let log = d.join("run.log");
+    let (_, err, success) = run_env(&["--quiet", "--log", p(&log), "dedup", p(&f)], &[]);
+    assert!(success && err.is_empty(), "{err}");
+    let text = fs::read_to_string(&log).unwrap();
+    assert!(text.starts_with("#mm {\"tool\":\"mmft\""), "{text}");
+    assert!(text.contains("] dropped 1 duplicate record(s)\n"), "{text}");
+    assert!(text.contains("] mmft done in "), "{text}");
+    // the logging flags are long only: -v is still grep's invert and -q
+    // trim's quality cut
+    assert_eq!(
+        ok(&["grep", "-v", "-p", "s1,s2,s3", p(&f)]),
+        ">s1dup dup of s1\nACGTACGTNNNNacgtacGG\n"
+    );
+    let (_, err, _) = run_env(&["--quiet", "--verbose", "len", p(&f)], &[]);
+    assert!(err.contains("cannot be used with"), "{err}");
 }

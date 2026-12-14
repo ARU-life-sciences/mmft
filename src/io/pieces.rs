@@ -755,7 +755,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let (fa, gz) = (dir.join("t.fa"), dir.join("t.fa.gz"));
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+        let mut c = mmio::bgzf::Compressor::new(mmio::bgzf::DEFAULT_LEVEL);
         let mut runs = 0;
         for case in 0..400 {
             let t = text(&mut rng);
@@ -767,7 +767,7 @@ mod tests {
             let mut at = 0;
             while at < t.len() {
                 let n = (rng.below(8) as usize).min(t.len() - at);
-                bgzf::compress_block(&mut c, &t[at..at + n], &mut z).unwrap();
+                c.block(&t[at..at + n], &mut z);
                 at += n;
             }
             z.extend_from_slice(&bgzf::EOF_BLOCK);
