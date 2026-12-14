@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (Yakushimabryum)
 
 - stderr is now the run log shared by the mm* tools (mm-io's `mmio::log`): a
   start line (command, start time in UTC, threads, inputs and their sizes),
@@ -26,7 +26,10 @@
   FASTQ in mm-io's benchmark, and writing after `finish` is an error rather than a panic.
   `io::bgzf::ParWriter` keeps its signature. `default_threads` is
   `mmio::default_threads`, the same rule.
-- New dependency: mm-io 0.2 (with its `bgzf` feature), for the library too.
+- New dependency: mm-io 0.2.1 (with its `bgzf` feature), for the library too.
+  0.2.1 is required: with 0.2.0, `--log FILE` naming one of the inputs
+  replaced that input with the log; now it is an error and the input is left
+  alone (test `log_file_never_overwrites_an_input`).
 - The minimum Rust version is now 1.88 (was 1.80), as for the other mm*
   crates, so that mmft can use mm-io. The CI job that builds with the
   minimum version checks 1.88.

@@ -1483,3 +1483,23 @@ fn run_log_on_stderr() {
     let (_, err, _) = run_env(&["--quiet", "--verbose", "len", p(&f)], &[]);
     assert!(err.contains("cannot be used with"), "{err}");
 }
+
+/// mm-io 0.2.0 opened the --log file before reading, so `--log x.fa ...
+/// x.fa` replaced the input with the log; 0.2.1 refuses it.
+#[test]
+fn log_file_never_overwrites_an_input() {
+    let (d, f) = fixture("loginput");
+    let mut targets = vec![f.clone()];
+    #[cfg(unix)]
+    {
+        let link = d.join("link.fa");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        targets.push(link);
+    }
+    for log in targets {
+        let (out, err, success) = run_env(&["--log", p(&log), "len", p(&f)], &[]);
+        assert!(!success && out.is_empty(), "{}: {err}", log.display());
+        assert!(err.contains("mmft: error: --log:"), "{err}");
+        assert_eq!(fs::read_to_string(&f).unwrap(), FA, "{}", log.display());
+    }
+}
