@@ -30,6 +30,7 @@
 use super::bgzf;
 use super::fasta::{desc_of, id_of, trim_cr, Format, Reader, Rest};
 use super::input;
+use super::progress::{self, Counter};
 use super::scan::{mapped, streamed, Stopped, CHUNK};
 use crate::seq;
 use anyhow::{bail, Context, Result};
@@ -207,8 +208,9 @@ where
         Some(Format::Fastq) => bail!("fasta_pieces needs FASTA input, not FASTQ"),
         Some(Format::Fasta) => {}
     }
+    let progress = r.progress();
     let (rest, base) = r.take_rest();
-    pieces_in(rest, base, threads, CHUNK, init, make, work, emit)
+    pieces_in(rest, base, progress, threads, CHUNK, init, make, work, emit)
 }
 
 /// Where the first `>` at a line start is in `d`, from `from` (at least
@@ -516,6 +518,7 @@ where
 fn pieces_in<S, O, N, M, W, E>(
     rest: Rest,
     base: u64,
+    progress: Option<Counter>,
     threads: usize,
     size: usize,
     init: N,
@@ -543,15 +546,22 @@ where
     };
     let chunk = |st: &mut S, d: &[u8], ls: bool| work_chunk(st, d, ls, &make, &work);
     let r = match rest {
-        Rest::Mapped(map, from) => {
-            mapped(&map, from, threads, size, &init, chunk, |c, d| m.take(c, d))
-        }
+        Rest::Mapped(map, from) => mapped(
+            &map,
+            from,
+            threads,
+            size,
+            progress.as_ref(),
+            &init,
+            chunk,
+            |c, d| m.take(c, d),
+        ),
         Rest::Stream(first, src) => {
             streamed(first, src, threads, size, &init, chunk, |c, d| m.take(c, d))
         }
         Rest::Bgzf(path) if threads <= 1 => {
             // one thread: inflating on a helper thread overlaps better
-            let (mut src, _) = input::open(&path, 1)?;
+            let (mut src, _) = input::open_with(&path, 1, progress)?;
             io::copy(&mut (&mut src).take(base), &mut io::sink())?;
             streamed(
                 Vec::new(),
@@ -570,7 +580,7 @@ where
                 File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
             let mut at = 0u64;
             bgzf::par_map(
-                Box::new(file),
+                progress::counted(Box::new(file), progress.as_ref(), 0),
                 threads,
                 &init,
                 |st, d| chunk(st, d, true),
@@ -697,6 +707,7 @@ mod tests {
         pieces_in(
             rest,
             base,
+            None,
             threads,
             size,
             || (),

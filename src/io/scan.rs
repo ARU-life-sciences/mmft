@@ -21,6 +21,7 @@
 use super::bgzf;
 use super::fasta::{desc_of, id_of, parse_error, trim_cr, Format, ParseErrorKind, Reader, Rest};
 use super::input::{self, Compression};
+use super::progress::{self, Counter};
 use crate::qual::Qual;
 use crate::seq::{self, Comp};
 use anyhow::{bail, Context, Result};
@@ -933,8 +934,9 @@ where
         Some(Format::Fasta) => bail!("fastq_records needs FASTQ input"),
         Some(Format::Fastq) => {}
     }
+    let progress = r.progress();
     let (rest, base) = r.take_rest();
-    fastq_records_in(rest, base, threads, CHUNK, init, make, work, emit)
+    fastq_records_in(rest, base, progress, threads, CHUNK, init, make, work, emit)
 }
 
 /// `fastq_records` with chunks of `size` bytes.
@@ -942,6 +944,7 @@ where
 fn fastq_records_in<S, O, N, M, W, E>(
     rest: Rest,
     base: u64,
+    progress: Option<Counter>,
     threads: usize,
     size: usize,
     init: N,
@@ -1022,11 +1025,20 @@ where
         drain(&mut carry, &mut off, &mut st, &mut emit, false)
     };
     let r = match rest {
-        Rest::Mapped(map, from) => mapped(&map, from, threads, size, &init, chunk, consume),
+        Rest::Mapped(map, from) => mapped(
+            &map,
+            from,
+            threads,
+            size,
+            progress.as_ref(),
+            &init,
+            chunk,
+            consume,
+        ),
         Rest::Stream(first, src) => streamed(first, src, threads, size, &init, chunk, consume),
         Rest::Bgzf(path) if threads <= 1 => {
             // one thread: inflating on a helper thread overlaps better
-            let (mut src, _) = input::open(&path, 1)?;
+            let (mut src, _) = input::open_with(&path, 1, progress)?;
             io::copy(&mut (&mut src).take(base), &mut io::sink())?;
             streamed(Vec::new(), Some(src), threads, size, &init, chunk, consume)
         }
@@ -1037,7 +1049,7 @@ where
                 File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
             let mut at = 0u64;
             bgzf::par_map(
-                Box::new(file),
+                progress::counted(Box::new(file), progress.as_ref(), 0),
                 threads,
                 &init,
                 |st, d| chunk(st, d, false),
@@ -1145,15 +1157,31 @@ pub fn records<F>(path: impl AsRef<Path>, threads: usize, want: Want, f: F) -> R
 where
     F: FnMut(&RecInfo) -> Result<()>,
 {
-    let path = crate::util::not_dash(path.as_ref());
+    let path = path.as_ref();
+    let progress = progress::for_path(crate::util::not_dash(path));
+    records_with(path, threads, want, progress, f)
+}
+
+/// [`records`], counting the file's bytes into `progress` as they are read.
+pub(crate) fn records_with<F>(
+    path: &Path,
+    threads: usize,
+    want: Want,
+    progress: Option<Counter>,
+    f: F,
+) -> Result<()>
+where
+    F: FnMut(&RecInfo) -> Result<()>,
+{
+    let path = crate::util::not_dash(path);
     let threads = crate::util::threads_or_default(threads);
     let mut f = f;
-    match parallel(path, threads, want, &mut f) {
+    match parallel(path, threads, want, progress.as_ref(), &mut f) {
         Err(e) if e.is::<Fallback>() => {}
         r => return r,
     }
     sequential(
-        input::open_reader(crate::util::dash(path), threads)?,
+        input::open_reader_with(crate::util::dash(path), threads, progress)?,
         want,
         f,
     )
@@ -1213,12 +1241,18 @@ where
 /// Where a parallel scan reads from.
 enum Source<'a> {
     Map(&'a memmap2::Mmap),
-    Bgzf(File),
+    Bgzf(Box<dyn Read + Send>),
     /// a stream, with its first chunk already read
     Stream(Vec<u8>, Box<dyn Read + Send>),
 }
 
-fn parallel<F>(path: Option<&Path>, threads: usize, want: Want, f: F) -> Result<()>
+fn parallel<F>(
+    path: Option<&Path>,
+    threads: usize,
+    want: Want,
+    progress: Option<&Counter>,
+    f: F,
+) -> Result<()>
 where
     F: FnMut(&RecInfo) -> Result<()>,
 {
@@ -1230,7 +1264,7 @@ where
                 // not to be truncated while it is read.
                 if let Ok(map) = unsafe { memmap2::Mmap::map(&file) } {
                     let first = map.first().copied();
-                    return by_format(Source::Map(&map), first, threads, want, f);
+                    return by_format(Source::Map(&map), first, threads, want, progress, f);
                 }
             }
             // (one thread does better streaming, with inflation on a helper)
@@ -1240,13 +1274,14 @@ where
                 let mut b = [0u8];
                 let n = bgzf::ParReader::new(Box::new(File::open(p)?), 1).read(&mut b)?;
                 let first = (n == 1).then_some(b[0]);
-                return by_format(Source::Bgzf(file), first, threads, want, f);
+                let file = progress::counted(Box::new(file), progress, 0);
+                return by_format(Source::Bgzf(file), first, threads, want, progress, f);
             }
             _ => {}
         }
     }
     // a stream: read the first chunk here, to fall back before starting
-    let (mut src, _) = input::open(crate::util::dash(path), threads)?;
+    let (mut src, _) = input::open_with(crate::util::dash(path), threads, progress.cloned())?;
     let mut first = Vec::new();
     read_chunk(&mut src, &mut first, CHUNK)?;
     let b = first.first().copied();
@@ -1254,34 +1289,48 @@ where
         let r = Reader::new(io::Cursor::new(first).chain(src));
         return sequential(r, want, f);
     }
-    by_format(Source::Stream(first, src), b, threads, want, f)
+    by_format(Source::Stream(first, src), b, threads, want, progress, f)
 }
 
 /// Scans FASTA or FASTQ, from the first byte of the input.
-fn by_format<F>(src: Source, first: Option<u8>, threads: usize, want: Want, f: F) -> Result<()>
+fn by_format<F>(
+    src: Source,
+    first: Option<u8>,
+    threads: usize,
+    want: Want,
+    progress: Option<&Counter>,
+    f: F,
+) -> Result<()>
 where
     F: FnMut(&RecInfo) -> Result<()>,
 {
     match first {
-        Some(b'>') => run(src, threads, want, Merger::new(want, f)),
-        Some(b'@') => run(src, threads, want, FqMerger::new(want, f)),
+        Some(b'>') => run(src, threads, want, progress, Merger::new(want, f)),
+        Some(b'@') => run(src, threads, want, progress, FqMerger::new(want, f)),
         _ => Err(Fallback.into()),
     }
 }
 
-fn run<M: Scan>(src: Source, threads: usize, want: Want, mut m: M) -> Result<()> {
+fn run<M: Scan>(
+    src: Source,
+    threads: usize,
+    want: Want,
+    progress: Option<&Counter>,
+    mut m: M,
+) -> Result<()> {
     match src {
         Source::Map(map) => mapped(
             map,
             0,
             threads,
             CHUNK,
+            progress,
             || (),
             |_, d, ls| M::scan(want, d, ls),
             |s, d| m.push(s, d),
         )?,
         Source::Bgzf(file) => bgzf::par_map(
-            Box::new(file),
+            file,
             threads,
             || (),
             |_, d| M::scan(want, d, M::ASSUME_LS),
@@ -1365,11 +1414,13 @@ fn read_chunk(r: &mut dyn Read, v: &mut Vec<u8>, size: usize) -> io::Result<()> 
 /// A memory-mapped plain file from byte `from`, in CHUNK pieces, as for
 /// `streamed`. Pages are handed back to the kernel once scanned, so memory
 /// stays small.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mapped<S, O, N, W, C>(
     map: &memmap2::Mmap,
     from: usize,
     threads: usize,
     size: usize,
+    progress: Option<&Counter>,
     init: N,
     work: W,
     mut consume: C,
@@ -1403,7 +1454,13 @@ where
             }
             (s, e, cs)
         },
-        |(s, e, cs)| consume(cs, &map[s..e]),
+        |(s, e, cs)| {
+            consume(cs, &map[s..e])?;
+            if let Some(c) = progress {
+                c.reach(e as u64);
+            }
+            Ok(())
+        },
     )
 }
 
@@ -1612,6 +1669,7 @@ mod tests {
                     let e = fastq_records_in(
                         Rest::Stream(Vec::new(), Some(src)),
                         0,
+                        None,
                         threads,
                         size,
                         || (),
@@ -1757,6 +1815,7 @@ mod tests {
                 fastq_records_in(
                     Rest::Stream(Vec::new(), Some(src)),
                     0,
+                    None,
                     threads,
                     size,
                     || (),
@@ -1802,6 +1861,7 @@ mod tests {
                     fastq_records_in(
                         Rest::Stream(Vec::new(), Some(src)),
                         0,
+                        None,
                         threads,
                         size,
                         || (),
@@ -1830,6 +1890,7 @@ mod tests {
             let r = fastq_records_in(
                 Rest::Stream(Vec::new(), Some(src)),
                 0,
+                None,
                 2,
                 size,
                 || (),

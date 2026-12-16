@@ -373,3 +373,148 @@ fn fasta_pieces_on_every_kind_of_input() {
     let (got, _) = read(r, 4);
     assert!(got == want[2..]);
 }
+
+/// Every way of reading every kind of input counts each byte of the file
+/// once: the progress hook's total is the file's size, from a few calls.
+#[test]
+fn progress_counts_each_file_byte_once() {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::Arc;
+
+    let d = Dir::new("progress");
+    let mut x = 11u64;
+    let mut base = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        b"ACGTNacgt"[(x % 9) as usize]
+    };
+    // ~9 MB of FASTA (several 4 MiB chunks and BGZF jobs), ~3 MB of FASTQ
+    let mut fa = Vec::new();
+    for i in 0..300 {
+        fa.extend(format!(">s{i} rec\n").bytes());
+        for _ in 0..500 {
+            fa.extend((0..60).map(|_| base()));
+            fa.push(b'\n');
+        }
+    }
+    let mut fq = Vec::new();
+    for i in 0..20_000 {
+        let s: Vec<u8> = (0..70).map(|_| base()).collect();
+        fq.extend(format!("@r{i}\n").bytes());
+        fq.extend(&s);
+        fq.extend(b"\n+\n");
+        fq.extend(std::iter::repeat_n(b'I', s.len()));
+        fq.push(b'\n');
+    }
+    let gzip = |v: &[u8]| {
+        let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        w.write_all(v).unwrap();
+        w.finish().unwrap()
+    };
+    let mut files: Vec<(PathBuf, bool)> = Vec::new();
+    for (stem, data, fasta) in [("a.fa", &fa, true), ("r.fq", &fq, false)] {
+        let p = d.0.join(stem);
+        std::fs::write(&p, data).unwrap();
+        files.push((p, fasta));
+        let p = d.0.join(format!("{stem}.gz"));
+        std::fs::write(&p, gzip(data)).unwrap();
+        files.push((p, fasta));
+        let p = d.0.join(format!("{stem}.bgz"));
+        let mut out = Out::open(&p, 4).unwrap();
+        out.write_all(data).unwrap();
+        out.finish().unwrap();
+        files.push((p, fasta));
+        #[cfg(feature = "zstd")]
+        {
+            let p = d.0.join(format!("{stem}.zst"));
+            std::fs::write(&p, zstd::encode_all(&data[..], 3).unwrap()).unwrap();
+            files.push((p, fasta));
+        }
+    }
+    // GenBank (read as converted FASTA, from a map), and an empty file
+    let gb = d.0.join("x.gb");
+    std::fs::write(
+        &gb,
+        "\nLOCUS       T1   8 bp    DNA     linear   PLN 01-JAN-2000\nFEATURES             Location/Qualifiers\nORIGIN\n        1 acgtacgt\n//\n",
+    )
+    .unwrap();
+    files.push((gb, true));
+    let empty = d.0.join("e.fa");
+    std::fs::write(&empty, "").unwrap();
+    files.push((empty, true));
+
+    for (path, fasta) in &files {
+        let size = std::fs::metadata(path).unwrap().len();
+        for threads in [1, 4] {
+            for how in ["next", "raw", "scan", "chunks"] {
+                let (sum, calls) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+                let (s, c) = (Arc::clone(&sum), Arc::clone(&calls));
+                let mut opts = mmft::OpenOptions::new();
+                opts.threads(threads).progress(move |n| {
+                    assert!(n > 0);
+                    s.fetch_add(n, Relaxed);
+                    c.fetch_add(1, Relaxed);
+                });
+                let mut seen = 0u64;
+                match how {
+                    "next" => {
+                        let mut r = opts.open(path).unwrap();
+                        while let Some(rec) = r.next().unwrap() {
+                            seen += rec.seq_len() as u64;
+                        }
+                    }
+                    "raw" => {
+                        let (mut r, _) = opts.open_raw(path).unwrap();
+                        let mut v = Vec::new();
+                        r.read_to_end(&mut v).unwrap();
+                        seen = v.len() as u64;
+                    }
+                    "scan" => opts
+                        .scan(path, Want::default(), |rec| {
+                            seen += rec.len;
+                            Ok(())
+                        })
+                        .unwrap(),
+                    _ if *fasta => {
+                        let mut r = opts.open(path).unwrap();
+                        mmft::fasta_pieces(
+                            &mut r,
+                            threads,
+                            || (),
+                            || 0u64,
+                            |_, o: &mut u64, p| *o += p.seq_len() as u64,
+                            |o| {
+                                seen += o;
+                                Ok(true)
+                            },
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        let mut r = opts.open(path).unwrap();
+                        mmft::fastq_map(
+                            &mut r,
+                            threads,
+                            |q| q.seq.len() as u64,
+                            |n| {
+                                seen += n;
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+                let what = format!("{} {how} at {threads} threads", path.display());
+                assert!(size == 0 || seen > 0, "{what}: read nothing");
+                assert_eq!(sum.load(Relaxed), size, "{what}");
+                // per chunk, block or read: never per record
+                assert!(
+                    calls.load(Relaxed) <= size / 1024 + 4,
+                    "{what}: {calls:?} calls"
+                );
+            }
+        }
+    }
+}

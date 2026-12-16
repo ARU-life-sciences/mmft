@@ -1,20 +1,23 @@
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use mmft::cmd;
 use mmio::log::{self, Level};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const ABOUT: &str = "mmft: a minimal, fast FASTA toolkit.
 
 Every command reads FASTA (or 4-line FASTQ, or GenBank/EMBL) from files or stdin,
-plain, gzip or BGZF (detected from the bytes, not the name). BGZF is decompressed
-on several threads. FASTQ in gives FASTQ out from record commands. Commands that only need names or lengths use a fresh .fai index if one
+plain, gzip, BGZF or zstd (detected from the bytes, not the name). gzip and BGZF
+are decompressed on several threads. FASTQ in gives FASTQ out from record commands. Commands that only need names or lengths use a fresh .fai index if one
 exists, and `extract` seeks through .fai/.gzi indexes instead of reading the
 whole file. Tables are tab-separated; coordinates in regions are 1-based
 inclusive, and BED output is 0-based half-open.
 
-stderr is the run log: a start line, reports and warnings, then a summary with
-wall time, CPU time and peak memory. --quiet (or MM_LOG=quiet) leaves only
-warnings and errors.";
+stderr is the run log: a start line, reports and warnings, a progress line while
+input files are read (percent and time left; on a terminal only when the output
+goes elsewhere), then a summary with wall time, CPU time and peak memory. --quiet
+(or MM_LOG=quiet) leaves only warnings and errors; MM_PROGRESS=never drops the
+progress line.";
 
 const EXAMPLES: &str = "\
 Examples:
@@ -35,6 +38,7 @@ Examples:
   mmft dust genome.fa > dust.bed                low-complexity regions (sdust), or -m to mask
   mmft mask -b rep.bed --hard genome.fa         hard-mask BED regions (default: soft, lowercase)
   mmft translate -T 5 mito_cds.fa               translate with genetic code 5
+  mmft orfs -s -m 300 genome.fa > orfs.faa      ATG-to-stop ORFs of >= 300 nt as proteins (getorf)
   mmft faidx genome.fa.gz                       build .fai (+ .gzi) like samtools
   mmft sort -o sorted.fa.gz asm.fa              longest first, written as BGZF
   mmft extract --ends 20k asm.fa.gz             first and last 20 kb of every sequence
@@ -144,6 +148,8 @@ enum Cmd {
     /// Six-frame translation (translate -f 6)
     #[command(hide = true)]
     Trans(cmd::records::TranslateArgs),
+    /// Open reading frames on both strands (EMBOSS getorf): proteins, nucleotides or BED
+    Orfs(cmd::orfs::OrfsArgs),
     /// First N records
     Head(cmd::records::HeadArgs),
     /// Trim reads: low-quality ends (BWA/cutadapt -q), fixed bases; drop short reads
@@ -200,6 +206,10 @@ fn main() {
         eprintln!("mmft: error: --log: {e}");
         std::process::exit(1)
     });
+    // one progress line over the input files, fed as mmft reads them
+    let reading = std::sync::Arc::new(ReadBar::new(&inputs));
+    let rb = std::sync::Arc::clone(&reading);
+    mmft::io::progress::set_default(move |p| rb.hook(p));
     let ctx = cmd::Ctx {
         threads,
         output: cli.output,
@@ -232,6 +242,7 @@ fn main() {
         Cmd::Reverse(a) => records::reverse(&ctx, a),
         Cmd::Translate(a) => records::translate(&ctx, a, "1"),
         Cmd::Trans(a) => records::translate(&ctx, a, "6"),
+        Cmd::Orfs(a) => orfs::orfs(&ctx, a),
         Cmd::Head(a) => records::head(&ctx, a),
         Cmd::Trim(a) => reads::trim(&ctx, a),
         Cmd::Interleave(a) => reads::interleave(&ctx, a),
@@ -248,12 +259,67 @@ fn main() {
         Cmd::Telomere(a) => motif::telomere(&ctx, a),
         Cmd::Skew(a) => motif::skew(&ctx, a),
     };
+    reading.finish();
     match res {
         Ok(()) => drop(run), // "mmft done in ..."
         // `mmft ... | head` closing the pipe early is not an error
         Err(e) if is_broken_pipe(&e) => run.exit(0),
         // "mmft failed after ...", then "mmft: error: ..."; exit status 1
         Err(e) => run.fail(e),
+    }
+}
+
+/// The progress line of a run: over the command's input files, each counted
+/// once however often it is opened (compressed bytes for compressed files).
+/// It is made when one is first read, so a command that only reads through
+/// an index shows none; with no file arguments it is for stdin, if read.
+struct ReadBar {
+    pending: Mutex<Vec<PathBuf>>,
+    total: Option<u64>,
+    bar: OnceLock<log::Progress>,
+}
+
+impl ReadBar {
+    fn new(inputs: &[PathBuf]) -> Self {
+        let mut pending = if inputs.is_empty() {
+            vec![PathBuf::from("-")]
+        } else {
+            inputs.to_vec()
+        };
+        // a file named twice is read twice but counted once
+        pending.sort();
+        pending.dedup();
+        // unknown if any is stdin
+        let total = pending
+            .iter()
+            .map(|p| match p.as_os_str() == "-" {
+                true => None,
+                false => std::fs::metadata(p).ok().map(|m| m.len()),
+            })
+            .sum();
+        ReadBar {
+            pending: Mutex::new(pending),
+            total,
+            bar: OnceLock::new(),
+        }
+    }
+
+    /// What to count `path`'s bytes with, the first time it is opened.
+    fn hook(&self, path: &Path) -> Option<impl Fn(u64) + Send + Sync + 'static> {
+        let mut pending = self.pending.lock().unwrap();
+        let i = pending.iter().position(|p| p == path)?;
+        pending.swap_remove(i);
+        let bar = self
+            .bar
+            .get_or_init(|| log::progress("reading", self.total, log::Unit::Bytes))
+            .clone();
+        Some(move |n| bar.add(n))
+    }
+
+    fn finish(&self) {
+        if let Some(bar) = self.bar.get() {
+            bar.clone().finish();
+        }
     }
 }
 

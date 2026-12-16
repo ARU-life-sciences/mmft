@@ -144,6 +144,7 @@ a warning, as gzip does, and a truncated file is an error that says where.
 | `flatten` (`unwrap`) | every sequence on one line |
 | `reverse` (`revcomp`, `rc`) | reverse-complement (IUPAC aware) |
 | `translate` | any frames (`-f 1,-1` or `-f 6`), NCBI genetic codes (`-T 5`; `--list-tables`), ambiguous codons resolved where possible (GCN → A), `-x` drops a final stop |
+| `orfs` | open reading frames on both strands as EMBOSS getorf finds them (byte-identical output): stop to stop or start to stop (`-s`), as proteins, nucleotides (`-n`) or BED (`-b`); lengths in nucleotides (`-m 300`), NCBI codes with their start codons (`-T 11`), circular sequences (`-c`) |
 | `head` | first N records (`--pairs`: pairs) |
 | `trim` | trim reads: low-quality ends (`-q 20` or `-q 10,20`, cutadapt's BWA algorithm), fixed bases (`-b`/`-e`), then drop short reads (`-m`); `--pairs` |
 | `interleave` | two files of mates (R1, R2) into one interleaved stream, checking the mates' IDs |
@@ -196,6 +197,11 @@ meanings (`grep -v`, `trim -q`).
   tables always have one. Stdin is labelled `-`.
 - **GC%** is (G+C)/(A+C+G+T), so Ns don't pull it down. seqkit divides by the
   full length instead.
+- **Progress:** while input files are read, stderr has a progress line (share
+  of the input, rate, time left), redrawn twice a second on a terminal (not
+  when the output goes to the same terminal) and every 30 s in a log file
+  (`MM_PROGRESS_EVERY=SECONDS`). Runs under 2 s show none, and
+  `MM_PROGRESS=never` turns it off.
 - An index is used only if it is at least as new as the FASTA. A stale one
   gives a warning and is ignored, and so does a FASTQ index. Like samtools,
   `faidx` leaves empty sequences out of the `.fai`.
@@ -275,6 +281,7 @@ mmft interleave r1.fq.gz r2.fq.gz | mmft seq --pairs -Q 25 | mmft deinterleave -
 mmft wrap asm.fa > wrapped.fa                 # 60 bases per line (-w 80 for 80)
 mmft flatten asm.fa.gz | paste - - | head     # one line each: ID and sequence side by side
 mmft translate -T 5 -x cds.fa                 # invertebrate mitochondrial code
+mmft orfs -s -m 300 asm.fa > orfs.faa         # ATG-to-stop ORFs of >= 100 codons (getorf -find 1)
 mmft locate -p TTAGGG -c asm.fa               # telomere motif counts
 mmft sort -o sorted.fa.gz asm.fa && mmft faidx sorted.fa.gz
 zcat ncbi.fna.gz | mmft seq -o asm.fa.gz      # plain gzip -> indexable BGZF
@@ -324,7 +331,9 @@ one chromosome is read on all of them; `mmft::scan`
 summarises every record (length, composition, N runs) on all threads;
 `Indexed` reads regions such as `chr1:1001-2000` through `.fai`/`.gzi`, and
 `io::bgzf::RandomReader` reads BGZF by the virtual offsets of a tabix or CSI
-index; `Out` writes FASTA, FASTQ or BGZF (BGZF with mm-io's parallel writer,
+index; `OpenOptions` opens files with a progress hook, which is passed each
+file's new bytes as they are read (compressed bytes for gzip and BGZF), for a
+progress bar; `Out` writes FASTA, FASTQ or BGZF (BGZF with mm-io's parallel writer,
 `mmio::bgzf`); `seq`, `translate` and `Dust` hold
 the sequence kernels. Malformed input is a `ParseError` (what and where)
 inside the `anyhow::Error`. Paths can be given as strings, `&Path` or

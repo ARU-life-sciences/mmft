@@ -17,6 +17,7 @@
 //! are converted to FASTA as they are read (see [`super::flat`]).
 
 use super::flat;
+use super::progress::Counter;
 use crate::seq;
 use anyhow::Result;
 use memchr::memchr;
@@ -29,6 +30,9 @@ const INIT_BUF: usize = 1 << 22;
 /// How often (bytes) mapped input is released, and the largest chunk the
 /// streaming API hands out from a mapped file.
 const RELEASE_EVERY: usize = 16 << 20;
+
+/// How often a mapped file's progress is reported (bytes).
+const PROGRESS_STEP: usize = 4 << 20;
 /// Largest chunk the streaming API hands out at once: small enough to still
 /// be in cache when the callback processes it after the `>` search.
 const STREAM_WINDOW: usize = 1 << 18;
@@ -192,6 +196,10 @@ pub struct Reader {
     /// the input is this regular BGZF file (so `take_rest` can hand it over
     /// to be inflated where it is parsed)
     bgzf: Option<std::path::PathBuf>,
+    /// counts the bytes read: of a map here, of a stream below its decoder
+    progress: Option<Counter>,
+    /// mapped bytes before this offset have been counted
+    reported: usize,
 }
 
 /// The unread rest of an input, for code that cuts it into chunks itself
@@ -400,6 +408,8 @@ impl Reader {
             counting: true,
             flat: None,
             bgzf: None,
+            progress: None,
+            reported: 0,
         }
     }
 
@@ -407,13 +417,21 @@ impl Reader {
     /// EMBL file is converted to FASTA instead (so `share_map` gives None).
     #[doc(hidden)]
     pub fn from_mmap(map: memmap2::Mmap) -> Self {
+        Self::from_mmap_counted(map, None)
+    }
+
+    /// As `from_mmap`, counting how far through the map the reading has got.
+    pub(crate) fn from_mmap_counted(map: memmap2::Mmap, progress: Option<Counter>) -> Self {
         let start = map
             .iter()
             .position(|b| !b.is_ascii_whitespace())
             .unwrap_or(map.len());
         if let Some(kind) = flat::sniff(&map[start..]) {
             let src = flat::MapRead::new(Arc::new(map), start);
-            return Self::from_flat(Box::new(src), kind);
+            let src = super::progress::counted(Box::new(src), progress.as_ref(), start as u64);
+            let mut r = Self::from_flat(src, kind);
+            r.progress = progress;
+            return r;
         }
         Reader {
             src: None,
@@ -433,6 +451,8 @@ impl Reader {
             counting: true,
             flat: None,
             bgzf: None,
+            progress,
+            reported: 0,
         }
     }
 
@@ -508,6 +528,17 @@ impl Reader {
         self.bgzf = Some(path.to_path_buf());
     }
 
+    /// The counter of a stream's bytes (counted below its decoder), for
+    /// code that takes over the rest of the input.
+    pub(crate) fn set_progress(&mut self, progress: Option<Counter>) {
+        self.progress = progress;
+    }
+
+    /// The input's progress counter, if any (for `take_rest` users).
+    pub(crate) fn progress(&self) -> Option<Counter> {
+        self.progress.clone()
+    }
+
     /// Hands over the input from the read position on, and its stream
     /// offset; the reader is at EOF afterwards.
     #[doc(hidden)]
@@ -540,6 +571,12 @@ impl Reader {
     #[inline]
     fn release(&mut self) {
         if let Store::Mapped(m) = &self.store {
+            if let Some(c) = &self.progress {
+                if self.pos >= self.reported + PROGRESS_STEP {
+                    c.reach(self.pos as u64);
+                    self.reported = self.pos;
+                }
+            }
             if self.releasing && self.pos >= self.released + RELEASE_EVERY {
                 #[cfg(unix)]
                 // Safety: the mapping is read-only and file-backed, so dropped
@@ -664,6 +701,9 @@ impl Reader {
     fn start_record(&mut self) -> Result<Option<Format>> {
         self.release();
         if !self.skip_blank()? {
+            if let (Store::Mapped(m), Some(c)) = (&self.store, &self.progress) {
+                c.reach(m.len() as u64);
+            }
             return Ok(None);
         }
         if self.format.is_none() && self.flat.is_none() && self.data()[self.pos] != b'>' {

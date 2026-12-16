@@ -124,6 +124,104 @@ pub const TABLES: &[(u8, &str, &[u8; 64])] = &[
     ),
 ];
 
+/// Start codons of each table in [`TABLES`] ('M' where a codon can start a
+/// protein), from NCBI's gc.prt (via Biopython 1.85). EMBOSS's copies lack
+/// some newer ones (GTG in table 3; TTG, ATA and GTG in table 13).
+pub const STARTS: &[(u8, &[u8; 64])] = &[
+    (
+        1,
+        b"---M---------------M---------------M----------------------------",
+    ),
+    (
+        2,
+        b"--------------------------------MMMM---------------M------------",
+    ),
+    (
+        3,
+        b"----------------------------------MM---------------M------------",
+    ),
+    (
+        4,
+        b"--MM---------------M------------MMMM---------------M------------",
+    ),
+    (
+        5,
+        b"---M----------------------------MMMM---------------M------------",
+    ),
+    (
+        6,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        9,
+        b"-----------------------------------M---------------M------------",
+    ),
+    (
+        10,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        11,
+        b"---M---------------M------------MMMM---------------M------------",
+    ),
+    (
+        12,
+        b"-------------------M---------------M----------------------------",
+    ),
+    (
+        13,
+        b"---M------------------------------MM---------------M------------",
+    ),
+    (
+        14,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        15,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        16,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        21,
+        b"-----------------------------------M---------------M------------",
+    ),
+    (
+        22,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        23,
+        b"--------------------------------M--M---------------M------------",
+    ),
+    (
+        24,
+        b"---M---------------M---------------M---------------M------------",
+    ),
+    (
+        25,
+        b"---M-------------------------------M---------------M------------",
+    ),
+    (
+        26,
+        b"-------------------M---------------M----------------------------",
+    ),
+    (
+        29,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        30,
+        b"-----------------------------------M----------------------------",
+    ),
+    (
+        33,
+        b"---M---------------M---------------M---------------M------------",
+    ),
+];
+
 /// Base -> 5-bit code: IUPAC bitmask (T=1, C=2, A=4, G=8, matching TCAG
 /// order), 16 = gap, 0 = invalid.
 const fn make_code() -> [u8; 256] {
@@ -249,6 +347,14 @@ impl Code {
         Ok(Code { lut })
     }
 
+    /// The amino acid of the codon `c[..3]`, as [`translate`](Self::translate)
+    /// gives it.
+    #[inline]
+    pub fn aa(&self, c: &[u8]) -> u8 {
+        let idx = CODE0[c[0] as usize] | CODE1[c[1] as usize] | CODE[c[2] as usize] as u16;
+        self.lut[idx as usize & (LUT - 1)]
+    }
+
     /// Appends the translation of whole codons of `seq` to `out` (a
     /// trailing partial codon is dropped).
     #[inline]
@@ -272,6 +378,30 @@ impl Code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_table_has_its_starts() {
+        assert_eq!(TABLES.len(), STARTS.len());
+        let codon = |s: &[u8]| {
+            let i = |b| b"TCAG".iter().position(|&x| x == b).unwrap();
+            i(s[0]) * 16 + i(s[1]) * 4 + i(s[2])
+        };
+        for ((id, _, aas), (sid, starts)) in TABLES.iter().zip(STARTS) {
+            assert_eq!(id, sid);
+            // ATG starts every code; no stop codon is a start
+            assert_eq!(starts[codon(b"ATG")], b'M', "table {id}");
+            assert!((0..64).all(|i| !(starts[i] == b'M' && aas[i] == b'*')));
+        }
+        let s11 = STARTS.iter().find(|t| t.0 == 11).unwrap().1;
+        let n: Vec<usize> = (0..64).filter(|&i| s11[i] == b'M').collect();
+        let want: Vec<usize> = [&b"TTG"[..], b"CTG", b"ATT", b"ATC", b"ATA", b"ATG", b"GTG"]
+            .iter()
+            .map(|c| codon(c))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(n, want);
+    }
 
     #[test]
     fn standard_and_ambiguous() {

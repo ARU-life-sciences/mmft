@@ -16,4 +16,5 @@ mod inflate;
 pub mod input;
 pub mod output;
 pub mod pieces;
+pub mod progress;
 pub mod scan;

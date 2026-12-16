@@ -250,6 +250,7 @@ pub mod util;
 pub use dust::Dust;
 pub use io::fai::{Entry, Fetcher, Indexed};
 pub use io::fasta::{desc_of, id_of, Format, ParseError, ParseErrorKind, Reader, Record};
+pub use io::input::OpenOptions;
 pub use io::output::{Out, Wrapping};
 pub use io::pieces::{fasta_pieces, Piece};
 pub use io::scan::{fastq_map, fastq_records, records as scan, FqRec, RecInfo, Want};
@@ -276,12 +277,14 @@ pub fn open(path: impl AsRef<std::path::Path>) -> anyhow::Result<Reader> {
     open_with_threads(path, util::default_threads())
 }
 
-/// [`open`] with BGZF inflated on `threads` threads (at most
-/// [`io::bgzf::MAX_READER_THREADS`]; 0 for [`default_threads`]). Read-ahead is two jobs of about 2 MiB
-/// per thread, so memory beyond the records themselves is about 6 MiB per
-/// thread. Plain files are memory-mapped and gzip is inflated on one
-/// thread, whatever `threads` is; `1` suits a program that already runs a
-/// reader per core.
+/// [`open`] with gzip and BGZF inflated on `threads` threads (0 for
+/// [`default_threads`]). BGZF takes at most
+/// [`io::bgzf::MAX_READER_THREADS`], reading ahead two jobs of about 2 MiB
+/// per thread (about 6 MiB of memory per thread beyond the records). Plain
+/// gzip takes at most 16, and needs more: about 150 MB at 8 threads, 225 MB
+/// at 16. Plain files are memory-mapped, whatever `threads` is. `1` suits a
+/// program that already runs a reader per core. [`OpenOptions`] also sets a
+/// progress hook.
 ///
 /// ```no_run
 /// // one reader per file, side by side: a thread each is plenty

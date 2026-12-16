@@ -6,6 +6,7 @@ use super::{write_record, Ctx, Files, Width, Wrap};
 use crate::io::fasta::{id_of, Format, Reader, Record};
 use crate::io::input::Inputs;
 use crate::io::output::Out;
+use crate::io::progress::Counter;
 use crate::io::scan::{self, FqRec};
 use crate::seq;
 use crate::util::{natural_cmp, parse_size, Rng};
@@ -219,11 +220,13 @@ fn split_record(rec: &[u8]) -> (&[u8], &[u8]) {
 /// `from`, to `each` in input order, as its bytes (header line to the next
 /// record), with `key` computed for it on the worker threads. Each worker
 /// takes the records starting in its 4 MiB of the file, reading on past
-/// its end for the last one; nothing is copied.
+/// its end for the last one; nothing is copied. The bytes done are counted
+/// into `progress`.
 fn mapped_records<'m, K, F, G>(
     map: &'m memmap2::Mmap,
     from: usize,
     threads: usize,
+    progress: Option<Counter>,
     key: F,
     mut each: G,
 ) -> Result<()>
@@ -261,8 +264,12 @@ where
         },
         |recs| {
             let upto = recs.last().map_or(released, |r| r.0);
+            let end = recs.last().map(|r| r.1);
             for (p, q, k) in recs {
                 each(&d[p..q], k)?;
+            }
+            if let (Some(c), Some(e)) = (&progress, end) {
+                c.reach(e as u64);
             }
             // pages behind the records done leave this process (they stay
             // in the page cache), as when the reader reads a mapped file
@@ -481,11 +488,13 @@ pub fn sample(ctx: &Ctx, a: &SampleArgs) -> Result<()> {
                     },
                 )?;
             } else if let Some((map, from)) = (ctx.threads > 1).then(|| r.take_map()).flatten() {
+                let progress = r.progress();
                 let mut buf = Vec::new();
                 mapped_records(
                     &map,
                     from,
                     ctx.threads,
+                    progress,
                     |_, _| (),
                     |rec, ()| {
                         if rng.unit() < p {
@@ -737,10 +746,12 @@ pub fn dedup(ctx: &Ctx, a: &DedupArgs) -> Result<()> {
                 },
             )?;
         } else if let Some((map, from)) = (ctx.threads > 1).then(|| r.take_map()).flatten() {
+            let progress = r.progress();
             mapped_records(
                 &map,
                 from,
                 ctx.threads,
+                progress,
                 |buf, rec| {
                     let (head, raw) = split_record(rec);
                     key(buf, head, raw)

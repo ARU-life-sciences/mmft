@@ -2,11 +2,13 @@
 //! the magic bytes, not the file name).
 
 use super::bgzf;
+use super::progress::{self, Counter, Hook};
 use anyhow::{bail, Context, Result};
 use std::fs::File;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver};
+use std::sync::Arc;
 use std::thread;
 
 /// How a file is compressed.
@@ -257,9 +259,23 @@ pub fn file_compression(path: impl AsRef<Path>) -> Result<Compression> {
 /// # Ok::<(), anyhow::Error>(())
 /// ```
 pub fn open(path: impl AsRef<Path>, threads: usize) -> Result<(Box<dyn Read + Send>, Compression)> {
-    let path = crate::util::not_dash(path.as_ref());
+    let path = path.as_ref();
+    open_with(
+        path,
+        threads,
+        progress::for_path(crate::util::not_dash(path)),
+    )
+}
+
+/// [`open`], counting the file's bytes into `ctr` as they are read.
+pub(crate) fn open_with(
+    path: &Path,
+    threads: usize,
+    ctr: Option<Counter>,
+) -> Result<(Box<dyn Read + Send>, Compression)> {
+    let path = crate::util::not_dash(path);
     let threads = crate::util::threads_or_default(threads);
-    let mut raw: Box<dyn Read + Send> = match path {
+    let raw: Box<dyn Read + Send> = match path {
         None => Box::new(io::stdin()),
         Some(p) if p.as_os_str() == "-" => Box::new(io::stdin()),
         Some(p) => {
@@ -272,13 +288,15 @@ pub fn open(path: impl AsRef<Path>, threads: usize) -> Result<(Box<dyn Read + Se
                 if let Ok(map) = unsafe { memmap2::Mmap::map(&f) } {
                     #[cfg(unix)]
                     let _ = map.advise(memmap2::Advice::Sequential);
-                    let r = super::gzip::GzReader::new(map, threads);
+                    let r = super::gzip::GzReader::counted(map, threads, ctr);
                     return Ok((Box::new(r), Compression::Gzip));
                 }
             }
             Box::new(io::Cursor::new(head).chain(f))
         }
     };
+    // counted below the decoder: bytes of the file as it is on disk
+    let mut raw = progress::counted(raw, ctr.as_ref(), 0);
     let head = sniff(&mut raw, 18)?;
     let comp = detect(&head)?;
     let chained: Box<dyn Read + Send> = Box::new(io::Cursor::new(head).chain(raw));
@@ -305,7 +323,21 @@ pub fn open(path: impl AsRef<Path>, threads: usize) -> Result<(Box<dyn Read + Se
 /// must not be truncated while it is read). [`crate::open_with_threads`]
 /// is this for a path.
 pub fn open_reader(path: impl AsRef<Path>, threads: usize) -> Result<super::fasta::Reader> {
-    let path = crate::util::not_dash(path.as_ref());
+    let path = path.as_ref();
+    open_reader_with(
+        path,
+        threads,
+        progress::for_path(crate::util::not_dash(path)),
+    )
+}
+
+/// [`open_reader`], counting the file's bytes into `ctr` as they are read.
+pub(crate) fn open_reader_with(
+    path: &Path,
+    threads: usize,
+    ctr: Option<Counter>,
+) -> Result<super::fasta::Reader> {
+    let path = crate::util::not_dash(path);
     let threads = crate::util::threads_or_default(threads);
     use super::fasta::Reader;
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
@@ -317,18 +349,123 @@ pub fn open_reader(path: impl AsRef<Path>, threads: usize) -> Result<super::fast
             if let Ok(map) = unsafe { memmap2::Mmap::map(&f) } {
                 #[cfg(unix)]
                 let _ = map.advise(memmap2::Advice::Sequential);
-                return Ok(Reader::from_mmap(map));
+                return Ok(Reader::from_mmap_counted(map, ctr));
             }
         }
     }
-    let (src, comp) = open(crate::util::dash(path), threads)?;
+    let (src, comp) = open_with(crate::util::dash(path), threads, ctr.clone())?;
     let mut r = Reader::from_stream(src);
+    r.set_progress(ctr);
     if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
         if comp == Compression::Bgzf && std::fs::metadata(p)?.is_file() {
             r.set_bgzf(p);
         }
     }
     Ok(r)
+}
+
+/// How to open inputs: threads, and a progress hook. Make one, set what you
+/// need, then open any number of files with it ([`open`](Self::open) for
+/// records in order, [`open_raw`](Self::open_raw) for the decompressed
+/// bytes, [`scan`](Self::scan) for per-record summaries on every thread).
+///
+/// The hook is passed the bytes of each file read so far, as they are on
+/// disk (compressed bytes for gzip, BGZF and zstd), so with the files'
+/// sizes as the total it gives a percentage and a time left. It is called
+/// from the threads that read, a few times per MiB at most, and every
+/// byte of a file is counted once, however it is read. With one hook for
+/// several files, the counts add up across them:
+///
+/// ```no_run
+/// use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+/// use std::sync::Arc;
+///
+/// let paths = ["reads_1.fq.gz", "reads_2.fq.gz"];
+/// let total: u64 = paths.iter().map(|p| std::fs::metadata(p).map_or(0, |m| m.len())).sum();
+/// let done = Arc::new(AtomicU64::new(0));
+/// let d = Arc::clone(&done);
+/// let mut opts = mmft::OpenOptions::new();
+/// opts.threads(4).progress(move |n| {
+///     d.fetch_add(n, Relaxed);
+/// });
+/// for p in paths {
+///     let mut r = opts.open(p)?;
+///     while let Some(rec) = r.next()? {
+///         // ...
+///     }
+/// }
+/// assert_eq!(done.load(Relaxed), total);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+///
+/// With [mm-io](https://docs.rs/mm-io)'s progress lines, the hook is
+/// `move |n| p.add(n)` for `p = mmio::log::progress("reading", Some(total),
+/// Unit::Bytes)` (a clone per file).
+#[derive(Clone, Default)]
+pub struct OpenOptions {
+    threads: usize,
+    progress: Option<Hook>,
+}
+
+impl std::fmt::Debug for OpenOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenOptions")
+            .field("threads", &self.threads)
+            .field("progress", &self.progress.is_some())
+            .finish()
+    }
+}
+
+impl OpenOptions {
+    /// [`default_threads`](crate::default_threads) threads, no progress hook.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Threads to decompress (and, for [`scan`](Self::scan), to parse) on;
+    /// 0 for [`default_threads`](crate::default_threads). As for
+    /// [`open_with_threads`](crate::open_with_threads).
+    pub fn threads(&mut self, threads: usize) -> &mut Self {
+        self.threads = threads;
+        self
+    }
+
+    /// Passes `f` the number of new bytes read from each file opened from
+    /// now on (see above).
+    pub fn progress(&mut self, f: impl Fn(u64) + Send + Sync + 'static) -> &mut Self {
+        self.progress = Some(Arc::new(f));
+        self
+    }
+
+    fn counter(&self, path: &Path) -> Option<Counter> {
+        match &self.progress {
+            Some(h) => Some(Counter::new(Arc::clone(h))),
+            None => progress::for_path(crate::util::not_dash(path)),
+        }
+    }
+
+    /// Opens `path` (`-` for stdin) to read its records in order, as
+    /// [`open_with_threads`](crate::open_with_threads).
+    pub fn open(&self, path: impl AsRef<Path>) -> Result<super::fasta::Reader> {
+        let path = path.as_ref();
+        open_reader_with(path, self.threads, self.counter(path))
+    }
+
+    /// Opens `path` (`-` for stdin) for its decompressed bytes, as [`open`].
+    pub fn open_raw(&self, path: impl AsRef<Path>) -> Result<(Box<dyn Read + Send>, Compression)> {
+        let path = path.as_ref();
+        open_with(path, self.threads, self.counter(path))
+    }
+
+    /// Summarises each record of `path` on every thread, as
+    /// [`scan`](crate::scan).
+    pub fn scan<F>(&self, path: impl AsRef<Path>, want: super::scan::Want, f: F) -> Result<()>
+    where
+        F: FnMut(&super::scan::RecInfo) -> Result<()>,
+    {
+        let path = path.as_ref();
+        super::scan::records_with(path, self.threads, want, self.counter(path), f)
+    }
 }
 
 /// The inputs of a command: file paths, or stdin when none are given.

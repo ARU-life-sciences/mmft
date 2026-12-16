@@ -6,6 +6,7 @@ pub mod features;
 pub mod gff;
 pub mod mask;
 pub mod motif;
+pub mod orfs;
 pub mod pieces;
 pub mod reads;
 pub mod records;

@@ -1,5 +1,54 @@
 # Changelog
 
+## Unreleased
+
+- New command `orfs`: open reading frames on both strands, found as EMBOSS
+  getorf finds them, stop to stop or (`-s`) start to stop, as proteins,
+  nucleotides (`-n`) or BED (`-b`). Lengths are in nucleotides (`-m 30`,
+  `-M`); `-T 0` is the standard code with ATG as its only start (getorf's
+  default) and any other `-T` an NCBI table with all its start codons; `-c`
+  for circular sequences, `-F` for the forward strand only, `--no-met`. The
+  output is getorf 6.6.0's byte for byte: 3,200 random cases (294,000 ORFs,
+  every mode and table, circular and short sequences) and the 370 Mb
+  *Vanessa atalanta* genome in three modes (125,359 and 43,949 ORFs). On that
+  genome it is 2.3-2.8 times faster than getorf on one thread and 9-12 times
+  on 8, in 68-81 MB (getorf 434 MB). It differs on purpose in a few places.
+  An ambiguous codon gives an amino acid, or is a stop, only when every
+  reading of it agrees; EMBOSS has some wrong (TRR is a stop though TGG is W,
+  YTN is L though TTT is F, MGA is X though both readings are R).
+  '-' counts as a position and bases are written as read (U kept), where
+  getorf drops gaps and writes U as T. Headers without a description have
+  no trailing space. On a circular sequence a frame with no stop codon is
+  reported for frame 3 too (getorf tests `>= maxsize` there), and as
+  nucleotides with `-n` (getorf writes the protein). The harness is
+  `bench/orfs/vs_getorf.py`; with `--iupac` it explains each difference by
+  the codons the two translate differently (1,800 cases, none left over).
+- A progress line on stderr while input files are read: the share of the
+  input read (in bytes as on disk, so compressed bytes for gzip, BGZF and
+  zstd), the rate and the time left. On a terminal it is redrawn twice a
+  second, but not when the output goes to the same terminal; in a log file
+  or pipe it is written every 30 s (`MM_PROGRESS_EVERY=SECONDS`). Nothing is
+  shown for runs under 2 s or with `MM_PROGRESS=never`, nor for commands
+  that only use an index (`len` and `names` with a `.fai`). With `--verbose`,
+  and always in the `--log` file, it ends with `reading done: SIZE in TIME`.
+  Every command counts each byte of its input once, whichever way it reads
+  it (memory map, streams, BGZF handed to threads, a scan that falls back to
+  the plain reader, files opened twice). The cost is at most about 2,000
+  calls per GB of input at 7 ns each; against 0.8.0 the timings in
+  `bench/progress.sh` (plain, gzip and BGZF, 8 commands) moved by -3.5% to
+  +4.9%, within the run-to-run spread.
+- Library: `OpenOptions` sets the threads and a progress hook,
+  `progress(|n| ...)`, which is passed the new bytes of each file as they are
+  read, whichever path reads them (`open`, `open_raw`, `scan`, and the
+  `fasta_pieces` and `fastq_map` of a reader it opened). Each byte is passed
+  once. `translate::STARTS` has every table's start codons (NCBI's), and
+  `Code::aa` translates one codon.
+- The docs of `open_with_threads` give the memory of reading compressed
+  input: about 6 MiB per thread for BGZF, about 150 MB at 8 threads and
+  225 MB at 16 for plain gzip (`bench/mem/`).
+- The tests no longer leave `mmft-test-*` directories in `/tmp`: they work
+  under cargo's target directory and remove what they make.
+
 ## 0.8.0 (Yakushimabryum)
 
 - stderr is now the run log shared by the mm* tools (mm-io's `mmio::log`): a

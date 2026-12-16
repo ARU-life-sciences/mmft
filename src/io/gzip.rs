@@ -20,6 +20,7 @@
 //! Stdin still goes through `flate2`.
 
 use super::inflate::{Inflater, WINDOW};
+use super::progress::Counter;
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read};
@@ -85,10 +86,12 @@ impl Source for memmap2::Mmap {
 
 impl Source for Vec<u8> {}
 
-/// Lets go of the compressed bytes before an offset, once.
+/// Lets go of the compressed bytes before an offset, once, and counts them
+/// as read.
 struct Done<'a> {
     src: &'a dyn Source,
     upto: Mutex<usize>,
+    progress: Option<Counter>,
 }
 
 impl Done<'_> {
@@ -97,6 +100,9 @@ impl Done<'_> {
         if to > *u {
             self.src.done_with(*u, to);
             *u = to;
+            if let Some(c) = &self.progress {
+                c.reach(to as u64);
+            }
         }
     }
 }
@@ -175,7 +181,13 @@ pub(crate) struct GzReader {
 impl GzReader {
     /// Decodes `data` (one or more gzip members) on `threads` threads, in
     /// the background.
+    #[cfg(test)]
     pub(crate) fn new<D: Source>(data: D, threads: usize) -> Self {
+        Self::counted(data, threads, None)
+    }
+
+    /// As `new`, reporting how far through `data` the decoding has got.
+    pub(crate) fn counted<D: Source>(data: D, threads: usize, progress: Option<Counter>) -> Self {
         let (tx, rx) = sync_channel(4);
         let data = Arc::new(data);
         let stats = Arc::new(Stats::default());
@@ -188,6 +200,7 @@ impl GzReader {
             let done = Done {
                 src: &*data,
                 upto: Mutex::new(0),
+                progress,
             };
             let res = if threads <= 1 || d.len() < 4 * CHUNK {
                 let mut check = Checker::default();
@@ -204,8 +217,15 @@ impl GzReader {
             } else {
                 parallel(&data, threads, &tx, &st, &pl, &done)
             };
-            if let Err(e) = res {
-                let _ = tx.send(Err(other(e)));
+            match res {
+                Ok(()) => {
+                    if let Some(c) = &done.progress {
+                        c.reach(d.len() as u64);
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(other(e)));
+                }
             }
         });
         GzReader {

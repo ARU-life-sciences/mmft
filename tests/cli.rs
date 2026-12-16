@@ -7,14 +7,38 @@ use std::process::{Command, Stdio};
 
 const FA: &str = ">s1 first seq\nACGTACGTNNNNacgtac\nGG\n>s2\nTTTTGGGGCCCCAAAA\n>s3 third\nATGGCCTAA\n>s1dup dup of s1\nACGTACGTNNNNacgtacGG\n";
 
-fn dir(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("mmft-test-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&d);
-    fs::create_dir_all(&d).unwrap();
-    d
+/// A test's own directory under cargo's target dir (not /tmp), removed when
+/// dropped, so passing tests leave nothing behind.
+struct TestDir(PathBuf);
+
+impl std::ops::Deref for TestDir {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
 }
 
-fn fixture(name: &str) -> (PathBuf, PathBuf) {
+impl AsRef<Path> for TestDir {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir(name: &str) -> TestDir {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("mmft-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    TestDir(d)
+}
+
+fn fixture(name: &str) -> (TestDir, PathBuf) {
     let d = dir(name);
     let f = d.join("t.fa");
     fs::write(&f, FA).unwrap();
@@ -1501,5 +1525,152 @@ fn log_file_never_overwrites_an_input() {
         assert!(!success && out.is_empty(), "{}: {err}", log.display());
         assert!(err.contains("mmft: error: --log:"), "{err}");
         assert_eq!(fs::read_to_string(&f).unwrap(), FA, "{}", log.display());
+    }
+}
+
+/// Every command that reads its input files through counts each file's
+/// bytes once (compressed bytes for gzip and BGZF), on one thread or
+/// several: `--verbose` shows the progress line's last report.
+#[test]
+fn progress_counts_whole_inputs() {
+    let (d, f) = fixture("progress");
+    let gz = d.join("t.fa.gz");
+    fs::write(&gz, flate_like_gzip(FA.as_bytes())).unwrap();
+    let bg = d.join("t.bgz");
+    ok(&["seq", "-o", p(&bg), p(&f)]);
+    let bed = d.join("r.bed");
+    fs::write(&bed, "s1\t0\t5\n").unwrap();
+    let cmds: &[&[&str]] = &[
+        &["stats"],
+        &["gc"],
+        &["comp"],
+        &["gaps"],
+        &["locate", "-p", "ACG"],
+        &["windows", "-W", "5"],
+        &["contigs"],
+        &["dust"],
+        &["mask", "-b", p(&bed)],
+        &["extract", "-r", "1-5"],
+        &["grep", "-v", "-p", "s3"],
+        &["seq", "-m", "1"],
+        &["wrap"],
+        &["translate"],
+        &["sample", "-p", "1"],
+        &["sort"],
+        &["dedup"],
+        &["rename", "-p", "x"],
+        &["merge"],
+        &["rotate", "-p", "1"],
+        &["telomere"],
+        &["skew"],
+    ];
+    for file in [&f, &gz, &bg] {
+        let size = fs::metadata(file).unwrap().len();
+        for threads in ["1", "4"] {
+            for c in cmds {
+                let mut args = vec!["--verbose", "-j", threads];
+                args.extend_from_slice(c);
+                args.push(p(file));
+                let (_, err, success) = run_env(&args, &[]);
+                assert!(success, "{args:?}: {err}");
+                let want = format!("reading done: {size} B in ");
+                assert!(err.contains(&want), "{args:?}: no '{want}' in\n{err}");
+            }
+        }
+    }
+    // stdin: counted too; an index alone (len with a .fai): no progress line
+    let (_, err, _) = run_stdin(&["--verbose", "stats"], Some(FA.as_bytes()));
+    assert!(
+        err.contains(&format!("reading done: {} B in ", FA.len())),
+        "{err}"
+    );
+    ok(&["faidx", p(&f)]);
+    let (_, err, _) = run_env(&["--verbose", "len", p(&f)], &[]);
+    assert!(!err.contains("reading"), "{err}");
+}
+
+/// `orfs` writes what EMBOSS getorf 6.6.0 writes (less the trailing space
+/// getorf leaves on a header without a description): the expected outputs
+/// are getorf's, run with `-minsize 6` and `-minsize 6 -find 3`.
+#[test]
+fn orfs_as_getorf() {
+    let d = dir("orfs");
+    let f = d.join("o.fa");
+    let fa = ">a\nATGAAATAGCCCATGTTTGGGTAACCCATGCATGCAAATGA\n>b some gene\nCCCTTACATCATTGA\n";
+    fs::write(&f, fa).unwrap();
+    let f = f.to_str().unwrap();
+    let getorf = ">a_1 [1 - 6]\nMK\n>a_2 [10 - 21]\nPMFG\n>a_3 [25 - 39]\nPMHAN\n>a_4 [5 - 40]\nNSPCLGNPCMQM\n\
+                  >a_5 [3 - 38]\nEIAHVWVTHACK\n>a_6 [41 - 3] (REVERSE SENSE)\nSFACMGYPNMGYF\n\
+                  >a_7 [40 - 2] (REVERSE SENSE)\nHLHAWVTQTWAIS\n>a_8 [39 - 1] (REVERSE SENSE)\nICMHGLPKHGLFH\n\
+                  >b_1 [2 - 13] some gene\nPYII\n>b_2 [3 - 14] some gene\nLTSL\n>b_3 [1 - 12] some gene\nPLHH\n\
+                  >b_4 [15 - 7] (REVERSE SENSE) some gene\nSMM\n>b_5 [8 - 3] (REVERSE SENSE) some gene\nCK\n\
+                  >b_6 [13 - 2] (REVERSE SENSE) some gene\nNDVR\n";
+    let (out, err, ok) = run(&["--quiet", "orfs", "-m", "6", f]);
+    assert!(ok, "{err}");
+    assert_eq!(out, getorf);
+    let (out, _, _) = run_stdin(&["--quiet", "orfs", "-m", "6"], Some(fa.as_bytes()));
+    assert_eq!(out, getorf, "stdin");
+    let getorf_find3 = ">a_1 [1 - 6]\nATGAAA\n>a_2 [13 - 21]\nATGTTTGGG\n>a_3 [28 - 39]\nATGCATGCAAAT\n\
+                        >a_4 [32 - 40]\nATGCAAATG\n>a_5 [29 - 3] (REVERSE SENSE)\nATGGGTTACCCAAACATGGGCTATTTC\n\
+                        >a_6 [33 - 1] (REVERSE SENSE)\nATGCATGGGTTACCCAAACATGGGCTATTTCAT\n\
+                        >b_1 [12 - 7] (REVERSE SENSE) some gene\nATGATG\n";
+    let (out, _, _) = run(&["--quiet", "orfs", "-s", "-n", "-m", "6", f]);
+    assert_eq!(out, getorf_find3);
+    // BED: 0-based, reverse-strand rows from END to START
+    let (out, _, _) = run(&["--quiet", "orfs", "-b", "-m", "6", "-F", f]);
+    assert_eq!(out.lines().next(), Some("a\t0\t6\ta_1\t0\t+"));
+    assert_eq!(out.lines().count(), 8);
+    let (out, _, _) = run(&["--quiet", "orfs", "-b", "-m", "6", f]);
+    assert!(out.contains("a\t2\t41\ta_6\t0\t-\n"), "{out}");
+    // errors
+    for (args, msg) in [
+        (&["orfs", "-T", "7", f][..], "unknown genetic code 7"),
+        (
+            &["orfs", "-m", "90", "-M", "30", f][..],
+            "is more than --max-len",
+        ),
+        (&["orfs", "-b", "-n", f][..], "cannot be used with"),
+    ] {
+        let (_, err, ok) = run(args);
+        assert!(!ok && err.contains(msg), "{args:?}: {err}");
+    }
+}
+
+/// Records are handed to the threads in batches; the output is the same,
+/// in the same order, whatever the thread count.
+#[test]
+fn orfs_same_on_any_thread_count() {
+    let d = dir("orfs-threads");
+    let f = d.join("big.fa");
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut fa = String::new();
+    for i in 0..1500 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let n = 200 + (x % 3800) as usize;
+        fa.push_str(&format!(">r{i}\n"));
+        for _ in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            fa.push(b"ACGTacgtN"[(x % 9) as usize] as char);
+        }
+        fa.push('\n');
+    }
+    fs::write(&f, &fa).unwrap();
+    let f = f.to_str().unwrap();
+    for extra in [&[][..], &["-s", "-n"][..], &["-c", "-b"][..]] {
+        let mut outs = Vec::new();
+        for j in ["1", "4"] {
+            let mut args = vec!["--quiet", "-j", j, "orfs", "-m", "150"];
+            args.extend_from_slice(extra);
+            args.push(f);
+            let (out, err, ok) = run(&args);
+            assert!(ok, "{err}");
+            outs.push(out);
+        }
+        assert!(outs[0].len() > 10_000, "{extra:?}: too few ORFs to test");
+        assert!(outs[0] == outs[1], "{extra:?}: -j 1 and -j 4 differ");
     }
 }
