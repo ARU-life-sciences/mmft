@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (Pentodon)
 
 - New command `orfs`: open reading frames on both strands, found as EMBOSS
   getorf finds them, stop to stop or (`-s`) start to stop, as proteins,

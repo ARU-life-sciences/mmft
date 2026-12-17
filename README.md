@@ -343,7 +343,7 @@ The library needs none of the command's dependencies (add
 
 ```toml
 [dependencies]
-mmft = { version = "0.8", default-features = false }
+mmft = { version = "0.9", default-features = false }
 ```
 
 ```rust
