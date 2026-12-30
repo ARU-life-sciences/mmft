@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- New commands `hextable` and `hexamer`, a port of Richard Durbin's hexamer
+  (MIT; LICENSE-hexamer) with its bugs fixed. `hextable` makes a
+  composition-normalised coding hexamer table from coding sequences in frame
+  (byte-identical to hextable's), or with `-2 FILE` a log-likelihood table
+  against FILE (hextable crashed there); `--code` takes the stops of any NCBI
+  code. `hexamer` scores the six frames of each sequence with a table and
+  reports every maximal-scoring segment over `-T` bits (default 20) as GFF3:
+  found exactly (Ruzzo and Tompa), from the table's values added exactly, with
+  N ending segments and coordinates that take in the last codon. hexamer's
+  rule misses some segments, and its single-precision running sums go wrong
+  along long sequences: on a 592 Mb fish genome a quarter of its segments
+  over 20 bits score 20 or less when added exactly, and 61% are off by more
+  than a bit. `--classic` writes hexamer's output byte
+  for byte instead. Checked against hexamer and an exact reference on 300
+  random cases and a 592 Mb genome (`bench/hexamer/`); on that genome it is
+  2.2 times faster than hexamer on one thread and 9 times on 4, in a third
+  of the memory on one thread.
+
 ## 0.9.0 (Pentodon)
 
 - New command `orfs`: open reading frames on both strands, found as EMBOSS

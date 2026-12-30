@@ -11,7 +11,7 @@ documentation = "https://docs.rs/mmft"
 repository = "https://github.com/ARU-life-sciences/mmft"
 rust-version = "1.88"
 # all that goes to crates.io, whatever else is in the working tree
-include = ["/src", "/tests", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+include = ["/src", "/tests", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/LICENSE-hexamer", "/CHANGELOG.md"]
 
 [dependencies]
 anyhow = "1.0.94"

@@ -39,6 +39,8 @@ Examples:
   mmft mask -b rep.bed --hard genome.fa         hard-mask BED regions (default: soft, lowercase)
   mmft translate -T 5 mito_cds.fa               translate with genetic code 5
   mmft orfs -s -m 300 genome.fa > orfs.faa      ATG-to-stop ORFs of >= 300 nt as proteins (getorf)
+  mmft hextable cds.fa > sp.hex                 coding hexamer table from CDS (Durbin's hextable)
+  mmft hexamer sp.hex genome.fa > coding.gff3   likely coding segments, six frames (hexamer)
   mmft faidx genome.fa.gz                       build .fai (+ .gzi) like samtools
   mmft sort -o sorted.fa.gz asm.fa              longest first, written as BGZF
   mmft extract --ends 20k asm.fa.gz             first and last 20 kb of every sequence
@@ -150,6 +152,10 @@ enum Cmd {
     Trans(cmd::records::TranslateArgs),
     /// Open reading frames on both strands (EMBOSS getorf): proteins, nucleotides or BED
     Orfs(cmd::orfs::OrfsArgs),
+    /// Composition-normalised coding hexamer table from coding sequences (Durbin's hextable)
+    Hextable(cmd::hexamer::HextableArgs),
+    /// Likely coding segments in six frames, scored with a hexamer table, as GFF3 (hexamer)
+    Hexamer(cmd::hexamer::HexamerArgs),
     /// First N records
     Head(cmd::records::HeadArgs),
     /// Trim reads: low-quality ends (BWA/cutadapt -q), fixed bases; drop short reads
@@ -243,6 +249,8 @@ fn main() {
         Cmd::Translate(a) => records::translate(&ctx, a, "1"),
         Cmd::Trans(a) => records::translate(&ctx, a, "6"),
         Cmd::Orfs(a) => orfs::orfs(&ctx, a),
+        Cmd::Hextable(a) => hexamer::hextable(&ctx, a),
+        Cmd::Hexamer(a) => hexamer::hexamer(&ctx, a),
         Cmd::Head(a) => records::head(&ctx, a),
         Cmd::Trim(a) => reads::trim(&ctx, a),
         Cmd::Interleave(a) => reads::interleave(&ctx, a),

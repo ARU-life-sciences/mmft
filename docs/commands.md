@@ -34,6 +34,8 @@ Every mmft command, the options they share, the run log on stderr, and examples.
 | `reverse` (`revcomp`, `rc`) | reverse-complement (IUPAC aware) |
 | `translate` | any frames (`-f 1,-1` or `-f 6`), NCBI genetic codes (`-T 5`; `--list-tables`), ambiguous codons resolved where possible (GCN → A), `-x` drops a final stop |
 | `orfs` | open reading frames on both strands as EMBOSS getorf finds them (byte-identical output): stop to stop or start to stop (`-s`), as proteins, nucleotides (`-n`) or BED (`-b`); lengths in nucleotides (`-m 300`), NCBI codes with their start codons (`-T 11`), circular sequences (`-c`) |
+| `hextable` | a coding hexamer table (Durbin's hextable, byte-identical): from coding sequences in frame, log2 of each in-frame hexamer's count over the mean of hexamers with the same composition, stops -100; `-2 FILE` log-likelihood against FILE's hexamers instead, `-n` every position, `--code` the stops of another NCBI code; stderr scores each training sequence |
+| `hexamer` | likely coding segments: in six frames, every maximal-scoring run of hexamer scores over `-T` bits (default 20), exact (Ruzzo-Tompa) and summed exactly, as GFF3; N breaks segments; `-S` bases covered per sequence, `-n` with a `hextable -n` table; `--classic` writes Durbin's hexamer output byte for byte (bench/hexamer) |
 | `head` | first N records (`--pairs`: pairs) |
 | `trim` | trim reads: low-quality ends (`-q 20` or `-q 10,20`, cutadapt's BWA algorithm), fixed bases (`-b`/`-e`), then drop short reads (`-m`); `--pairs` |
 | `interleave` | two files of mates (R1, R2) into one interleaved stream, checking the mates' IDs |
@@ -92,6 +94,8 @@ mmft wrap asm.fa > wrapped.fa                 # 60 bases per line (-w 80 for 80)
 mmft flatten asm.fa.gz | paste - - | head     # one line each: ID and sequence side by side
 mmft translate -T 5 -x cds.fa                 # invertebrate mitochondrial code
 mmft orfs -s -m 300 asm.fa > orfs.faa         # ATG-to-stop ORFs of >= 100 codons (getorf -find 1)
+mmft hextable cds.fa > sp.hex                 # coding hexamer table from CDS in frame
+mmft hexamer -T 40 sp.hex asm.fa > coding.gff3  # likely coding segments over 40 bits
 mmft locate -p TTAGGG -c asm.fa               # telomere motif counts
 mmft sort -o sorted.fa.gz asm.fa && mmft faidx sorted.fa.gz
 zcat ncbi.fna.gz | mmft seq -o asm.fa.gz      # plain gzip -> indexable BGZF

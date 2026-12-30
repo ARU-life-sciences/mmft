@@ -46,6 +46,7 @@ can be indexed) and `--no-index`. `mmft COMMAND -h` has the rest.
 | `grep`, `filter`, `regex` | records by ID list or header regex |
 | `seq`, `wrap`, `flatten`, `reverse` | rewrap, filter by length or quality, FASTQ to FASTA; reverse complement |
 | `translate`, `orfs` | translation in any frames and NCBI codes; open reading frames (EMBOSS getorf) |
+| `hextable`, `hexamer` | likely coding segments, from hexamer tables (Durbin's hexamer) |
 | `head`, `sample`, `sort`, `dedup` | first N; a seeded sample; by length or name; drop duplicates |
 | `rename`, `merge`, `split` | new IDs; all records into one; one file into many |
 | `trim`, `interleave`, `deinterleave` | quality-trim reads (cutadapt `-q`); two files of mates into one and back |
@@ -152,9 +153,8 @@ fails. `dust` finds sdust's intervals on A/C/G/T.
 - **Indexes.** A `.fai` (and `.gzi` for BGZF) is used only if it is at least as new as the FASTA.
   `len`, `names`, `num` and `n50` then read only the index, and `extract` only the bytes it needs.
 - **Circular sequences**: `extract -c`, `locate --circular` and `windows -c` cross the origin.
-- **Statistics in windows.** `mmft windows -W 10k asm.fa.gz | mmft comp` gives a row per window.
-  The statistics that follow from these counts match
-  [fasta_windows](https://github.com/tolkit/fasta_windows) in every window of a 609 Mb assembly.
+- **Statistics in windows.** `mmft windows -W 10k asm.fa.gz | mmft comp` gives a row per window,
+  matching [fasta_windows](https://github.com/tolkit/fasta_windows) on a 609 Mb assembly.
 - **Read pairs.** `--pairs` (`seq`, `grep`, `head`, `sample`, `trim`) keeps interleaved mates together.
 - [docs/conventions.md](docs/conventions.md): IDs, line widths, formats, AGP, DUST and pairs, in full.
 
@@ -166,6 +166,7 @@ There is no paper: cite the repository and the version used.
   [samtools](https://www.htslib.org): mmft does their everyday jobs; its `.fai` is samtools'.
 - [gffread](https://github.com/gpertea/gffread), [cutadapt](https://github.com/marcelm/cutadapt)
   and [EMBOSS](https://emboss.sourceforge.net) getorf: `features -G`, `trim` and `orfs` match them.
+- [hexamer](https://github.com/richarddurbin/hexamer): `hextable` and `hexamer` port it.
 - [sdust](https://github.com/lh3/sdust): `dust` ports it. Symmetric DUST: Morgulis et al. (2006),
   *J Comput Biol* 13:1028, [doi:10.1089/cmb.2006.13.1028](https://doi.org/10.1089/cmb.2006.13.1028).
 - [rapidgzip](https://github.com/mxmlnkn/rapidgzip): how plain gzip is decoded on several threads.
@@ -175,4 +176,5 @@ There is no paper: cite the repository and the version used.
 ## Licence
 
 MIT ([LICENSE](LICENSE)). `dust` ports sdust from minimap2's `sdust.c` (MIT; Copyright (c) 2018-
-Dana-Farber Cancer Institute, 2017-2018 Broad Institute, Inc.).
+Dana-Farber Cancer Institute, 2017-2018 Broad Institute, Inc.). `hextable` and `hexamer`
+port Richard Durbin's hexamer (MIT; [LICENSE-hexamer](LICENSE-hexamer)).
