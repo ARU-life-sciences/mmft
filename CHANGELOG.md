@@ -18,7 +18,10 @@
   for byte instead. Checked against hexamer and an exact reference on 300
   random cases and a 592 Mb genome (`bench/hexamer/`); on that genome it is
   2.2 times faster than hexamer on one thread and 9 times on 4, in a third
-  of the memory on one thread.
+  of the memory on one thread. `docs/hexamer.md` is a guide to both: how
+  they work, making a good table, choosing `-T`, and an evaluation on
+  *C. elegans* chromosome V held out of training (at 20 bits 83% of the
+  coding bases and 78% of the exons found; `--classic` 58% and 41%).
 
 ## 0.9.0 (Pentodon)
 

@@ -44,6 +44,24 @@ python3 bench/hexamer/exact_scores.py worm.hex genome.fa hexamer.gff > exact.tsv
 segment hexamer printed, exactly, to show what its single-precision sums
 do.
 
+`eval_genome.sh GENOME ANNOT TEST OUT` measures how well tables find
+annotated coding sequence on a sequence held out of training. It trains
+tables on the CDS of every other sequence: all genes (the longest
+transcript of each, pseudogenes left out), seeded samples of 100 to 3,000
+genes, and a `-2` table against the non-coding sequence. It then scans TEST
+at `-T` 10 to 80, and `--classic` at 20 and 40. `eval_annotation.py` scores
+each run against TEST's CDS, by base, by base in frame, and by exon. As a
+control for chance, the script also scans TEST reversed but not
+complemented, and `breakdown.tsv` says where the segments fall: over a CDS
+on their strand, over one on the other strand only, or over none. The
+results for *C. elegans* chromosome V are in
+[docs/hexamer.md](../../docs/hexamer.md).
+
+```sh
+MMFT=target/release/mmft BEDTOOLS=bedtools J=4 EXCLUDE=NC_001328.1 TABLES=durbin=worm.hex \
+  bench/hexamer/eval_genome.sh GCF_000002985.6_WBcel235_genomic.fna GCF_000002985.6_WBcel235_genomic.gff.gz NC_003283.11 out/
+```
+
 ## Results (2026-12-29)
 
 The random cases: 300 cases plus the 3 Mb record gave 156 classic and 148

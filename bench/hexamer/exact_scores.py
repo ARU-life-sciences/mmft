@@ -7,10 +7,14 @@ exact score. hexamer reads N (and any other non-ACGT) as C, and so does this.
 
 usage: exact_scores.py TABLE FASTA CLASSIC_GFF [SEQ ...]   (only these SEQs)
 """
+import os
 import sys
 from decimal import Decimal
 
-import numpy as np
+# NumPy asks for huge pages for large arrays; on nodes with fragmented memory
+# the kernel then stalls compacting it (minutes of system time), so don't
+os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
+import numpy as np  # noqa: E402
 
 tab_file, fa_file, gff_file = sys.argv[1:4]
 only = set(sys.argv[4:])

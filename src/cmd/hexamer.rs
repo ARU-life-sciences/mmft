@@ -35,7 +35,13 @@ get no penalty.
 The table goes to stdout (or -o): 4,096 numbers, 16 per line, as Durbin's hextable writes them \
 with -o, so either program reads the other's tables. stderr reports how informative the table \
 is and scores each training sequence (or those of -s FILE) in frame: coding sequences should \
-almost all score above 0.
+almost all score above 0. One far below 0 has in-frame stops (-100 each): a pseudogene (NCBI's \
+GFF3 gives them CDS lines, marked pseudo=true), a CDS partial at its 5' end, or one out of \
+frame; such sequences are better left out. All the isoforms of a gene count its shared exons \
+several times, so one transcript per gene is the cleaner set; a few hundred genes make nearly \
+as good a table as thousands. A -2 table against \
+non-coding sequence (introns, intergenic) gives purer segments than a composition table. \
+docs/hexamer.md in mmft's repository has the details and an evaluation on C. elegans.
 
 Fixed from hextable: -2 works (hextable crashed); there is no limit of 1,000 sequences; a \
 hexamer with a base other than ACGT is left out (hextable stopped reading at an N or IUPAC \
@@ -58,6 +64,16 @@ exactly. Bases other than ACGT end segments. Output is GFF3 sorted by position: 
 strand, phase 0 (with -n '.'). A segment covers every base of its hexamers, so on its strand it \
 starts at the first base of a codon and is a whole number of codons long. -S gives one line per \
 sequence instead: length, number of segments and bases covered by any.
+
+Choosing -T: on C. elegans chromosome V, with a table from the other chromosomes, 20 bits found \
+83% of the coding bases and 78% of the exons of 100 bp or more, but under half the bases \
+covered were annotated CDS: segments also lay over coding sequence on its other strand, in \
+introns and pseudogenes, and between genes (chance, judged on the chromosome reversed, was 5% \
+of the segments); 40 bits found 53% of the coding bases, \
+two-thirds of what it covered being CDS. Coding sequence also scores on its other strand: \
+where segments on the two strands overlap, the higher-scoring one is usually on the right \
+strand (84% of the wrong-strand segments there were outscored). docs/hexamer.md in mmft's \
+repository has the evaluation.
 
 Fixed from Durbin's hexamer: scores are added exactly (hexamer keeps single-precision running \
 sums along each frame, which drift: on a 592 Mb fish genome half its segments 1-5 Mb along a \

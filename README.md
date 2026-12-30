@@ -46,7 +46,7 @@ can be indexed) and `--no-index`. `mmft COMMAND -h` has the rest.
 | `grep`, `filter`, `regex` | records by ID list or header regex |
 | `seq`, `wrap`, `flatten`, `reverse` | rewrap, filter by length or quality, FASTQ to FASTA; reverse complement |
 | `translate`, `orfs` | translation in any frames and NCBI codes; open reading frames (EMBOSS getorf) |
-| `hextable`, `hexamer` | likely coding segments, from hexamer tables (Durbin's hexamer) |
+| `hextable`, `hexamer` | likely coding segments, from hexamer tables ([guide](docs/hexamer.md)) |
 | `head`, `sample`, `sort`, `dedup` | first N; a seeded sample; by length or name; drop duplicates |
 | `rename`, `merge`, `split` | new IDs; all records into one; one file into many |
 | `trim`, `interleave`, `deinterleave` | quality-trim reads (cutadapt `-q`); two files of mates into one and back |
