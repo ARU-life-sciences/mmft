@@ -125,20 +125,76 @@ fn long_sequences_split_by_frame() {
     fa.push(b'\n');
     let f = Temp::new("long.fa", &fa);
     let t = data("train.hex");
-    for classic in [false, true] {
+    for mode in [None, Some("--classic"), Some("--best")] {
         let mut outs = Vec::new();
         for j in ["1", "4"] {
             let mut args = vec!["hexamer", "-j", j, "-T", "30"];
-            if classic {
-                args.push("--classic");
-            }
+            args.extend(mode);
             args.extend_from_slice(&[&t, f.path()]);
             let (out, err, ok) = mmft(&args, None);
             assert!(ok, "{err}");
             outs.push(out);
         }
-        assert_eq!(outs[0], outs[1], "classic {classic}");
-        assert!(outs[0].lines().count() > copies * 10);
+        assert_eq!(outs[0], outs[1], "{mode:?}");
+        assert!(outs[0].lines().count() > copies * 5, "{mode:?}");
+    }
+}
+
+/// --best keeps some of the default lines, in order; no two kept segments
+/// share half of the shorter, and each dropped one shares half with a kept
+/// one that scores at least as much.
+#[test]
+fn best_keeps_the_best_of_overlapping() {
+    let (t, ah6) = (data("train.hex"), data("AH6.dna"));
+    let run = |extra: &[&str]| {
+        let mut args = vec!["hexamer", "-T", "5"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[&t, &ah6]);
+        let (out, err, ok) = mmft(&args, None);
+        assert!(ok, "{err}");
+        out
+    };
+    let (all, best) = (run(&[]), run(&["--best"]));
+    let segs = |out: &str| -> Vec<(String, usize, usize, f64)> {
+        out.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                (
+                    l.to_string(),
+                    f[3].parse().unwrap(),
+                    f[4].parse().unwrap(),
+                    f[5].parse().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let (all, best) = (segs(&all), segs(&best));
+    assert!(
+        best.len() * 2 < all.len() && !best.is_empty(),
+        "{} of {}",
+        best.len(),
+        all.len()
+    );
+    let mut it = all.iter();
+    assert!(best.iter().all(|b| it.any(|a| a.0 == b.0)), "not in order");
+    let half = |a: &(String, usize, usize, f64), b: &(String, usize, usize, f64)| {
+        let shared = (a.2.min(b.2) + 1).saturating_sub(a.1.max(b.1));
+        shared > 0 && 2 * shared > (a.2 - a.1).min(b.2 - b.1)
+    };
+    for (i, a) in best.iter().enumerate() {
+        assert!(
+            !best[i + 1..].iter().any(|b| half(a, b)),
+            "{} overlaps",
+            a.0
+        );
+    }
+    for a in all.iter().filter(|a| !best.contains(a)) {
+        assert!(
+            best.iter().any(|b| half(a, b) && b.3 >= a.3),
+            "{} dropped",
+            a.0
+        );
     }
 }
 
@@ -201,6 +257,17 @@ fn errors_say_what_is_wrong() {
     assert!(!ok && err.contains("unknown genetic code 7"), "{err}");
     let (_, err, ok) = mmft(&["hextable", "-"], Some(b">a\nATGAA\n"));
     assert!(!ok && err.contains("no hexamers"), "{err}");
+    let (_, err, ok) = mmft(
+        &[
+            "hexamer",
+            "--best",
+            "--classic",
+            &data("train.hex"),
+            &data("AH6.dna"),
+        ],
+        None,
+    );
+    assert!(!ok && err.contains("cannot be used with"), "{err}");
 }
 
 #[test]

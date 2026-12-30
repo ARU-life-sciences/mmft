@@ -16,7 +16,7 @@ use crate::seq;
 use crate::translate::TABLES;
 use anyhow::{bail, Context, Result};
 use clap::Args;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,6 +74,13 @@ two-thirds of what it covered being CDS. Coding sequence also scores on its othe
 where segments on the two strands overlap, the higher-scoring one is usually on the right \
 strand (84% of the wrong-strand segments there were outscored). docs/hexamer.md in mmft's \
 repository has the evaluation.
+
+--best keeps one segment per region: from the highest score down, a segment is dropped if one \
+already kept shares at least half of the shorter of the two, on either strand and in any frame. \
+On chromosome V at 20 bits it kept 39,763 of the 68,989 segments and found 81% of the coding \
+bases instead of 83% (72% of the exons instead of 78%), while segments mostly in a CDS but on \
+the wrong strand or frame fell from 21% to 6%. Use it to call the strand and frame of coding \
+regions or to count them; leave it off to measure how much sequence looks coding.
 
 Fixed from Durbin's hexamer: scores are added exactly (hexamer keeps single-precision running \
 sums along each frame, which drift: on a 592 Mb fish genome half its segments 1-5 Mb along a \
@@ -144,6 +151,10 @@ pub struct HexamerArgs {
     /// One line per sequence (length, segments, bases covered) instead of the segments
     #[arg(short = 'S', long)]
     pub summary: bool,
+    /// Keep only the best of overlapping segments: from the highest score down, drop a segment
+    /// if a kept one overlaps at least half of the shorter (either strand, any frame)
+    #[arg(long, conflicts_with = "classic")]
+    pub best: bool,
     /// Durbin's hexamer output byte for byte (its segment rule, sums, coordinates, 8 columns)
     #[arg(long)]
     pub classic: bool,
@@ -866,6 +877,8 @@ struct Scan {
     thresh_micro: i64,
     classic: bool,
     summary: bool,
+    /// keep only the best of overlapping segments
+    best: bool,
     feature: String,
 }
 
@@ -945,7 +958,17 @@ impl Scan {
 
     /// Writes a sequence's segments (all frames, in hexamer's frame order),
     /// or its summary line, to `t`.
-    fn write(&self, id: &[u8], len: usize, segs: &mut [Seg], total: u64, t: &mut Vec<u8>) -> Tally {
+    fn write(
+        &self,
+        id: &[u8],
+        len: usize,
+        segs: &mut Vec<Seg>,
+        total: u64,
+        t: &mut Vec<u8>,
+    ) -> Tally {
+        if self.best {
+            best_only(segs);
+        }
         let mut tally = Tally {
             seqs: 1,
             bases: len as u64,
@@ -1038,6 +1061,45 @@ fn gff_escape(id: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// Keeps the best of overlapping segments (--best): from the highest score
+/// down (ties by position), a segment is dropped if a kept one overlaps at
+/// least half of the shorter of the two, on either strand and in any frame.
+/// Kept segments can still overlap a little, as exons' segments often do at
+/// their ends. The order of `segs` is kept.
+fn best_only(segs: &mut Vec<Seg>) {
+    let mut order: Vec<usize> = (0..segs.len()).collect();
+    let at = |s: &Seg| (s.start, s.end, s.reverse);
+    order.sort_unstable_by(|&i, &j| {
+        (segs[j].score.key().cmp(&segs[i].score.key())).then(at(&segs[i]).cmp(&at(&segs[j])))
+    });
+    // kept segments by (start, index), to their end; a kept segment that
+    // overlaps [s, e] starts in [s - longest kept + 1, e]
+    let mut kept: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut longest = 0;
+    let mut keep = vec![false; segs.len()];
+    for i in order {
+        let (s, e) = (segs[i].start, segs[i].end);
+        let len = e - s + 1;
+        let from = (s + 1).saturating_sub(longest);
+        let clash = kept
+            .range((from, 0)..=(e, usize::MAX))
+            .any(|(&(ks, _), &ke)| {
+                let shared = (e.min(ke) + 1).saturating_sub(s.max(ks));
+                2 * shared >= len.min(ke - ks + 1) && shared > 0
+            });
+        if !clash {
+            kept.insert((s, i), e);
+            longest = longest.max(len);
+            keep[i] = true;
+        }
+    }
+    let mut k = 0;
+    segs.retain(|_| {
+        k += 1;
+        keep[k - 1]
+    });
+}
+
 /// Totals for the run's summary line.
 #[derive(Default)]
 struct Tally {
@@ -1101,6 +1163,7 @@ pub fn hexamer(ctx: &Ctx, a: &HexamerArgs) -> Result<()> {
         thresh_micro: (a.threshold * MICRO).round() as i64,
         classic: a.classic,
         summary: a.summary,
+        best: a.best,
         feature,
     };
     let mut out = ctx.out()?;
@@ -1503,6 +1566,7 @@ mod tests {
             thresh_micro: 0,
             classic: false,
             summary: true,
+            best: false,
             feature: "x".into(),
         };
         let seg = |start, end, reverse| Seg {
@@ -1521,5 +1585,51 @@ mod tests {
         let n = sc.write(b"s", 100, &mut segs, 0, &mut t);
         assert_eq!(n.covered, 30 + 6);
         assert_eq!(t, b"s\t100\t4\t36\t36.00\n");
+    }
+
+    /// --best against a plain quadratic version, on random segments with
+    /// many ties and nested, abutting and one-base overlaps.
+    #[test]
+    fn best_keeps_the_best_of_overlapping() {
+        let half = |a: &Seg, b: &Seg| {
+            let shared = (a.end.min(b.end) + 1).saturating_sub(a.start.max(b.start));
+            let short = (a.end - a.start).min(b.end - b.start) + 1;
+            shared > 0 && 2 * shared >= short
+        };
+        let mut rng = Rng::new(11);
+        for _ in 0..3000 {
+            let n = rng.below(25) as usize;
+            let mut segs: Vec<Seg> = (0..n)
+                .map(|_| {
+                    let start = 1 + rng.below(60) as usize;
+                    Seg {
+                        start,
+                        end: start + rng.below(30) as usize,
+                        score: Score::Micro(rng.below(8) as i64),
+                        reverse: rng.below(2) == 1,
+                    }
+                })
+                .collect();
+            let mut order: Vec<&Seg> = segs.iter().collect();
+            order.sort_by_key(|s| (-s.score.key(), s.start, s.end, s.reverse));
+            let mut want: Vec<&Seg> = Vec::new();
+            for s in order {
+                if !want.iter().any(|k| half(s, k)) {
+                    want.push(s);
+                }
+            }
+            let key = |s: &Seg| (s.start, s.end, s.reverse, s.score.key());
+            let mut want: Vec<_> = want.into_iter().map(key).collect();
+            want.sort();
+            let before: Vec<_> = segs.iter().map(key).collect();
+            best_only(&mut segs);
+            let got: Vec<_> = segs.iter().map(key).collect();
+            // the order is kept
+            let mut it = before.iter();
+            assert!(got.iter().all(|g| it.any(|b| b == g)));
+            let mut got = got;
+            got.sort();
+            assert_eq!(got, want);
+        }
     }
 }

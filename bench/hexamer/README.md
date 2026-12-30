@@ -49,8 +49,10 @@ annotated coding sequence on a sequence held out of training. It trains
 tables on the CDS of every other sequence: all genes (the longest
 transcript of each, pseudogenes left out), seeded samples of 100 to 3,000
 genes, and a `-2` table against the non-coding sequence. It then scans TEST
-at `-T` 10 to 80, and `--classic` at 20 and 40. `eval_annotation.py` scores
-each run against TEST's CDS, by base, by base in frame, and by exon. As a
+at `-T` 10 to 80, with `--best` at 10 to 40 (all genes and `-2`), and
+`--classic` at 20 and 40. `eval_annotation.py` scores each run against
+TEST's CDS, by base, by base in frame, by exon, and by segment (the share
+mostly in a CDS's strand and frame, and mostly in a CDS but not). As a
 control for chance, the script also scans TEST reversed but not
 complemented, and `breakdown.tsv` says where the segments fall: over a CDS
 on their strand, over one on the other strand only, or over none. The

@@ -7,8 +7,8 @@
 #   n100 ...   seeded samples of 100, 300, 1000 and 3000 genes
 #   llr        all genes, -2 against the non-coding sequence (all but CDS)
 # plus TABLES="name=path ..." given ready-made. Scans TEST with each at several
-# -T (and --classic for 'all' and TABLES) and scores the segments with
-# eval_annotation.py. As a control for chance segments, scans TEST reversed (not
+# -T (--best at 10 to 40 for 'all' and 'llr', --classic for 'all' and TABLES)
+# and scores the segments with eval_annotation.py. As a control for chance segments, scans TEST reversed (not
 # complemented: the same composition and repeats, no real codons) into control.tsv,
 # and says where the segments of 'all' and 'llr' fall in breakdown.tsv.
 # MMFT=path/to/mmft, BEDTOOLS=path/to/bedtools, J=threads. Writes OUTDIR/results.tsv and the tables' logs.
@@ -58,6 +58,12 @@ for k in all n100 n300 n1000 n3000 llr ${TABLES:+$(for x in $TABLES; do echo ${x
     q hexamer -T $t "${tab[$k]}" test.fa > seg/$k/T$t.gff3
     files+=(seg/$k/T$t.gff3)
   done
+  if [ $k = all ] || [ $k = llr ]; then
+    for t in 10 20 30 40; do
+      q hexamer --best -T $t "${tab[$k]}" test.fa > seg/$k/best.T$t.gff3
+      files+=(seg/$k/best.T$t.gff3)
+    done
+  fi
   if [ $k = all ] || [[ " ${TABLES:-} " == *" $k="* ]]; then
     for t in 20 40; do
       q hexamer --classic -T $t "${tab[$k]}" test.fa > seg/$k/classic.T$t.gff
@@ -76,13 +82,14 @@ for k in all ${TABLES:+$(for x in $TABLES; do echo ${x%%=*}; done)}; do
 done | { printf 'table\tT\tsegments\tsegment_bp\tper_Mb\n'; cat; } > control.tsv
 # where segments fall: over a CDS on their strand, only on the other strand (and
 # then whether a segment on the CDS's strand over them scores higher), or over no
-# CDS (and then inside a gene's span, or a pseudogene's)
+# CDS (and then inside a gene's span, or a pseudogene's); 'all+best' is --best
 awk -F'\t' -v OFS='\t' '{print $1, $4 - 1, $5, ".", ".", $7}' test.cds.gff3 | sort -k2,2n > test.cds.bed
 zcat -f "$annot" | awk -F'\t' -v t="$test" -v OFS='\t' '$1 == t && $3 == "gene" && !/pseudo=true/ {print $1, $4 - 1, $5}' | sort -k2,2n > test.genes.bed
 zcat -f "$annot" | awk -F'\t' -v t="$test" -v OFS='\t' '$1 == t && ($3 == "pseudogene" || /pseudo=true/) {print $1, $4 - 1, $5}' | sort -k2,2n > test.pseudo.bed
-for k in all llr; do
+for k in all llr all+best llr+best; do
+  f=T; [ "${k#*+}" = best ] && f=best.T
   for t in 20 40; do
-    grep -v '^#' seg/$k/T$t.gff3 | awk -F'\t' -v OFS='\t' '{print $1, $4 - 1, $5, NR, $6, $7}' | sort -k2,2n > s.bed
+    grep -v '^#' seg/${k%+*}/$f$t.gff3 | awk -F'\t' -v OFS='\t' '{print $1, $4 - 1, $5, NR, $6, $7}' | sort -k2,2n > s.bed
     "$bedtools" intersect -s -u -a s.bed -b test.cds.bed > s.same.bed
     "$bedtools" intersect -s -v -a s.bed -b test.cds.bed | "$bedtools" intersect -u -a - -b test.cds.bed > s.other.bed
     "$bedtools" intersect -v -a s.bed -b test.cds.bed > s.none.bed

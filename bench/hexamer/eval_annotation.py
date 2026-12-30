@@ -21,6 +21,10 @@ strand and frame of a CDS there. Prints one TSV line per file (header first):
   cds_in_frame   share of CDS bases in a segment in their frame
   exons_found    share of CDS pieces of >= 100 bp at least half covered
                  in frame (each distinct piece once, over all isoforms)
+  segs_in_frame  share of segments with at least half their bases in a CDS
+                 in their own strand and frame
+  segs_misframed share of segments at least half in CDS, but not half in
+                 their own strand and frame
 """
 import os
 import sys
@@ -55,14 +59,22 @@ def segments(path):
 
 coding = cds != 0
 n_coding = int(coding.sum())
+c_coding = np.concatenate([[0], np.cumsum(coding, dtype=np.int64)])
+c_bit = [np.concatenate([[0], np.cumsum((cds >> b) & 1, dtype=np.int64)]) for b in range(6)]
 big = [p for p in pieces if p[1] - p[0] + 1 >= 100]
-print("label\tfile\tsegments\tcovered_bp\tin_cds\tin_frame\tcds_found\tcds_in_frame\texons_found")
+print("label\tfile\tsegments\tcovered_bp\tin_cds\tin_frame\tcds_found\tcds_in_frame\texons_found"
+      "\tsegs_in_frame\tsegs_misframed")
 for path in sys.argv[4:]:
     seg = np.zeros(n, dtype=np.uint8)
-    k = 0
+    k = framed = misframed = 0
     for s, e, st in segments(path):
-        seg[s - 1:e] |= 1 << (s % 3) if st == "+" else 8 << (e % 3)
+        b = s % 3 if st == "+" else 3 + e % 3
+        seg[s - 1:e] |= 1 << b
         k += 1
+        if 2 * (c_bit[b][e] - c_bit[b][s - 1]) >= e - s + 1:
+            framed += 1
+        elif 2 * (c_coding[e] - c_coding[s - 1]) >= e - s + 1:
+            misframed += 1
     covered = seg != 0
     right = (seg & cds) != 0
     cov, hit, ok = int(covered.sum()), int((covered & coding).sum()), int(right.sum())
@@ -74,4 +86,5 @@ for path in sys.argv[4:]:
                 found += 1
     share = lambda a, b: "%.3f" % (a / b) if b else "NA"
     print("\t".join([label, os.path.basename(path), str(k), str(cov), share(hit, cov), share(ok, cov),
-                     share(hit, n_coding), share(ok, n_coding), share(found, len(big))]))
+                     share(hit, n_coding), share(ok, n_coding), share(found, len(big)),
+                     share(framed, k), share(misframed, k)]))

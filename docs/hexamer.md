@@ -23,6 +23,7 @@ segments, roughly one per exon or long exon piece, each in its frame.
 mmft features -G genome.fa annot.gff3 > cds.fa      # coding sequences in frame, from an annotation
 mmft hextable cds.fa > sp.hex                       # the table; stderr says how good it is
 mmft hexamer sp.hex asm.fa > coding.gff3            # segments over 20 bits, as GFF3
+mmft hexamer --best sp.hex asm.fa > best.gff3       # only the best of overlapping segments
 mmft hexamer -S sp.hex asm.fa                       # bases covered, per sequence
 ```
 
@@ -116,6 +117,16 @@ split by frame across threads, so one long chromosome also runs in
 parallel. A 592 Mb genome took 29 s on one thread (80 MB) and 7 s on four
 (143 MB).
 
+Coding sequence scores in more than one frame and on both strands, so a
+coding region usually has several overlapping segments. `--best` keeps one
+segment per region: from the highest score down, a segment is dropped if a
+segment already kept shares at least half of the shorter of the two, on
+either strand and in any frame. Segments that overlap less than that, as
+the segments of neighbouring exons often do at their ends, are both kept.
+Use `--best` to call the strand and frame of coding regions or to count
+them, and leave it off to measure how much sequence looks coding (see the
+evaluation below for what it changes).
+
 ### Output
 
 GFF3, one line per segment, sorted by start, end and strand:
@@ -141,8 +152,8 @@ AH6	hexamer	train.hex	552	938	46.3570	-	0	.
 A segment covers every base of its hexamers, so it is a whole number of
 codons long; on the minus strand its first codon is the three bases that
 end at column 5. Segments in different frames and on different strands can
-overlap, as coding sequence also scores on its other strand (see the
-evaluation below).
+overlap, as coding sequence also scores on its other strand, unless
+`--best` is given.
 
 With `-S` the output is one line per sequence instead: `id`, `length`,
 `segments`, `covered` (bases in at least one segment, counted once) and
@@ -240,8 +251,27 @@ Coding sequence also scores on its other strand, as the reverse complement
 of codon-biased sequence is itself biased. Where segments on the two
 strands overlap, the one on the CDS's strand usually scores higher: of the
 13,491 segments over a CDS only on its other strand, 11,400 (84%) are
-outscored by a segment over them on the CDS's strand. To call the strand of
-a region, take its best segment.
+outscored by a segment over them on the CDS's strand. `--best` keeps only
+the best segment of a region, and here is what it does:
+
+| table | `-T` | `--best` | segments | mostly in a CDS, its strand and frame | mostly in a CDS, other strand or frame | over a CDS only on its other strand | bases in CDS | CDS bases found | exons found |
+|---|---:|:---:|---:|---:|---:|---:|---:|---:|---:|
+| all genes | 20 |  | 68,989 | 22.8% | 21.2% | 19.6% | 47.1% | 82.5% | 77.6% |
+| all genes | 20 | yes | 39,763 | 36.4% | 6.2% | 7.5% | 48.5% | 81.0% | 72.1% |
+| all genes | 40 |  | 11,740 | 60.2% | 10.0% | 9.2% | 68.1% | 53.0% | 38.5% |
+| all genes | 40 | yes | 9,862 | 70.8% | 2.8% | 3.0% | 68.7% | 52.8% | 37.9% |
+| all genes, `-2` | 20 |  | 61,049 | 26.4% | 43.6% | 30.7% | 66.6% | 76.0% | 73.8% |
+| all genes, `-2` | 20 | yes | 26,645 | 56.0% | 8.4% | 7.0% | 68.4% | 74.9% | 68.9% |
+| all genes, `-2` | 40 |  | 14,324 | 55.3% | 28.0% | 19.8% | 78.3% | 52.6% | 41.3% |
+| all genes, `-2` | 40 | yes | 9,649 | 80.0% | 3.2% | 2.3% | 79.0% | 52.4% | 40.2% |
+
+"Mostly" is at least half of a segment's bases. At 20 bits `--best` drops
+42% of the segments but only 1.5 points of the coding bases found, and the
+segments lying mostly in a CDS on the wrong strand or frame fall from a
+fifth to 6%. It costs 5.5 points of the exons, as a segment is dropped
+whenever a higher-scoring one overlaps half of it, even one on the wrong
+strand or frame. The bases covered outside CDS fall only from 5.2 to
+4.8 Mb.
 
 The threshold therefore trades coverage for purity. 20 bits finds most of
 the coding sequence, which suits estimating coding content or looking for
@@ -272,7 +302,8 @@ sequence of the training chromosomes (all but their CDS), is far purer. At
 than the composition table reaches even at 30 bits (61%). Where a non-coding
 background is at hand, it is the better choice, though more of its
 segments lie on the other strand of a CDS (31% at 20 bits, against 20%), so
-taking the best segment of a region matters more with it. `--classic`, with
+`--best` matters more with it: with both, 56% of the segments at 20 bits
+lie mostly in a CDS in its strand and frame, and 80% at 40 bits. `--classic`, with
 hexamer's segment rule and single-precision sums, finds only 58% of the
 coding bases and 41% of the exons at 20 bits, against 83% and 78%.
 

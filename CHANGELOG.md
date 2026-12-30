@@ -22,6 +22,11 @@
   they work, making a good table, choosing `-T`, and an evaluation on
   *C. elegans* chromosome V held out of training (at 20 bits 83% of the
   coding bases and 78% of the exons found; `--classic` 58% and 41%).
+  `--best` keeps only the best of overlapping segments (from the highest
+  score down, dropping any that shares half of the shorter with one kept):
+  on chromosome V at 20 bits it drops 42% of the segments for 1.5 points of
+  the coding bases found, and segments on the wrong strand or frame of a CDS
+  fall from 21% to 6%.
 
 ## 0.9.0 (Pentodon)
 
