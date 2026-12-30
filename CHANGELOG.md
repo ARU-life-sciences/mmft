@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 (Muriella)
 
 - New commands `hextable` and `hexamer`, a port of Richard Durbin's hexamer
   (MIT; LICENSE-hexamer) with its bugs fixed. `hextable` makes a
@@ -27,6 +27,8 @@
   on chromosome V at 20 bits it drops 42% of the segments for 1.5 points of
   the coding bases found, and segments on the wrong strand or frame of a CDS
   fall from 21% to 6%.
+- The README is shorter; the detail moved to `docs/` (`commands.md`,
+  `conventions.md`, `library.md`, `benchmarks.md`).
 
 ## 0.9.0 (Pentodon)
 

@@ -61,7 +61,7 @@ The library needs none of the command's dependencies (add `features = ["zstd"]` 
 
 ```toml
 [dependencies]
-mmft = { version = "0.9", default-features = false }
+mmft = { version = "0.10", default-features = false }
 ```
 
 ```rust
@@ -107,7 +107,7 @@ ends with `mmft: error: ...` and exit status 1.
 
 ```
 $ mmft gaps asm.fa
-mmft 0.9.0 gaps · started 2026-12-17 18:29:54 UTC · 8 threads · asm.fa (65 B)
+mmft 0.10.0 gaps · started 2026-12-17 18:29:54 UTC · 8 threads · asm.fa (65 B)
 chr1	8	18	10
 mmft done in 0.0s · CPU 0.0s · peak memory 5.8 MB
 ```
