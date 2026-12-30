@@ -111,7 +111,7 @@ pub struct MergeArgs {
 #[command(group(ArgGroup::new("how").required(true).args(["number", "parts", "by_id"])))]
 #[command(
     after_help = "Files are named STEM_chunk_K.fa (K from 0) or ID.fa (.fq for FASTQ), in --dir. \
-Mind the team file-count quota when splitting into many files."
+-i writes a file per record, which can be very many files."
 )]
 pub struct SplitArgs {
     #[command(flatten)]

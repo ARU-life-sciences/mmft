@@ -5,7 +5,7 @@ GCA_900324485.3 (592 Mb, 123 sequences), dmAdoAnnu1 is *Adonis annua* hap1 GCA_9
 (14.1 Gb, 7,367 sequences, 4.5 GB as BGZF). The ORF benchmark is in
 [`bench/orfs/`](../bench/orfs/README.md), on *Vanessa atalanta* (370 Mb).
 
-In brief, with the input page-cached on an 8-thread share of a farm node:
+In brief, with the input page-cached on an 8-thread share of a compute node:
 
 | compared with | task | mmft is |
 |---|---|---:|
@@ -22,7 +22,7 @@ With one thread each mmft was faster on all 22 tasks too (1.5-17x), and
 details:
 
 600 Mb fish genome (`fMasArm1`, 123 sequences, 80-column lines), page-cached,
-on an 8-thread share of a shared farm node, compared with mmft 0.3.2, seqkit
+on an 8-thread share of a shared compute node, compared with mmft 0.3.2, seqkit
 2.10 and samtools 1.21:
 
 | task | mmft | mmft 0.3.2 | seqkit / samtools / others |
@@ -43,7 +43,7 @@ on an 8-thread share of a shared farm node, compared with mmft 0.3.2, seqkit
 | low-complexity regions (DUST) | 5.5 s | | 95 s (`sdust`), 126 s (`dustmasker`) |
 | soft-mask 845k BED regions | 0.81 s | | 3.9 s (`bedtools maskfasta -soft`) |
 
-On a 14 Gb genome stored as a 4.5 GB BGZF release on Lustre (`dmAdoAnnu1`),
+On a 14 Gb genome stored as a 4.5 GB BGZF release on a parallel file system (`dmAdoAnnu1`),
 `mmft -j 8 stats` takes 4.9 s using 118 MB of memory. With its index,
 `mmft len` takes 0.05 s and extracting 1 Mb from the middle takes 0.1 s.
 
