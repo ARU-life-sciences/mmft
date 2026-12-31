@@ -30,6 +30,12 @@ mmft hexamer -S sp.hex asm.fa                       # bases covered, per sequenc
 The table belongs to the species whose genes trained it, as codon usage
 differs between species ([Making a good table](#making-a-good-table)).
 
+From Rust, the library's `mmft::hexamer` module does the same in-process:
+`Counts` and `Table::composition` (or `Table::ratio` for `-2`) make the
+table, and `Scanner::segments` returns the segments `hexamer` writes, 0-based
+and half-open, with their strand, frame and score. Its documentation on
+docs.rs has examples.
+
 ## How it works
 
 ### The table

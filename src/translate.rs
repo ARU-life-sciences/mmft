@@ -287,13 +287,26 @@ const LUT: usize = 32 * 32 * 32;
 /// assert_eq!(aa, b"W*");
 /// # Ok::<(), anyhow::Error>(())
 /// ```
+#[derive(Clone)]
 pub struct Code {
     lut: Box<[u8; LUT]>,
+}
+
+impl std::fmt::Debug for Code {
+    /// `Code { .. }`: the lookup table is 32,768 bytes.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("Code").finish_non_exhaustive()
+    }
 }
 
 impl Code {
     /// The table for NCBI genetic code `table` (1 standard, 2 vertebrate
     /// mitochondrial, 11 bacterial and plastid, ...: any in [`TABLES`]).
+    ///
+    /// # Errors
+    ///
+    /// When `table` is not in [`TABLES`]; the message lists the codes there
+    /// are.
     pub fn new(table: u8) -> Result<Code> {
         let Some(&(_, _, aas)) = TABLES.iter().find(|t| t.0 == table) else {
             let ids: Vec<String> = TABLES.iter().map(|t| t.0.to_string()).collect();

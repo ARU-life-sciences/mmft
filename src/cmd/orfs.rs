@@ -1,11 +1,11 @@
 //! `mmft orfs`: open reading frames on both strands, as EMBOSS getorf finds
 //! them (same ORFs, positions, numbering and order), as proteins,
-//! nucleotides or BED.
+//! nucleotides or BED. The finding is the library's [`crate::orfs`].
 
 use super::{Ctx, Files};
 use crate::io::fasta::{desc_of, id_of};
+use crate::orfs::{check_table, place, span, Finder, Options};
 use crate::seq;
-use crate::translate::{Code, STARTS, TABLES};
 use anyhow::{bail, Result};
 use clap::Args;
 use std::io::Write;
@@ -72,263 +72,9 @@ pub struct OrfsArgs {
     pub width: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
-    Start,
-    Stop,
-    Other,
-}
-
-/// A genetic code with its start codons, typing codons as getorf does.
-struct Codons {
-    code: Code,
-    /// by unambiguous TCAG index; an ambiguous codon is never a start
-    starts: [bool; 64],
-}
-
-/// T/U, C, A, G (either case) -> 0..3; anything else 4.
-static TCAG: [u8; 256] = {
-    let mut t = [4u8; 256];
-    let p: [(u8, u8); 5] = [(b'T', 0), (b'U', 0), (b'C', 1), (b'A', 2), (b'G', 3)];
-    let mut i = 0;
-    while i < p.len() {
-        t[p[i].0 as usize] = p[i].1;
-        t[(p[i].0 + 32) as usize] = p[i].1;
-        i += 1;
-    }
-    t
-};
-
-impl Codons {
-    fn new(table: u8) -> Result<Codons> {
-        let id = if table == 0 { 1 } else { table };
-        let code = Code::new(id)?;
-        let mut starts = [false; 64];
-        if table == 0 {
-            starts[2 * 16 + 3] = true; // ATG
-        } else {
-            let s = STARTS
-                .iter()
-                .find(|t| t.0 == id)
-                .expect("every table has starts")
-                .1;
-            for (i, &c) in s.iter().enumerate() {
-                starts[i] = c == b'M';
-            }
-        }
-        Ok(Codons { code, starts })
-    }
-
-    /// The codon at `c[..3]`: a start (checked first, as getorf does), a
-    /// stop, or neither; and its amino acid.
-    #[inline]
-    fn kind(&self, c: &[u8]) -> (Kind, u8) {
-        let aa = self.code.aa(c);
-        let (a, b, d) = (
-            TCAG[c[0] as usize],
-            TCAG[c[1] as usize],
-            TCAG[c[2] as usize],
-        );
-        if (a | b | d) < 4 && self.starts[(a as usize) * 16 + (b as usize) * 4 + d as usize] {
-            (Kind::Start, aa)
-        } else if aa == b'*' {
-            (Kind::Stop, aa)
-        } else {
-            (Kind::Other, aa)
-        }
-    }
-}
-
-/// What to find and report.
-struct Find<'a> {
-    codons: &'a Codons,
-    start: bool,
-    nuc: bool,
-    /// sizes in the units of the output (codons for proteins)
-    min: usize,
-    max: usize,
-    met: bool,
-    circular: bool,
-}
-
-impl Find<'_> {
-    fn grow(&self, cur: &mut Vec<u8>, s: &[u8], pos: usize, aa: u8) {
-        if self.nuc {
-            cur.extend_from_slice(&s[pos..pos + 3]);
-        } else {
-            cur.push(aa);
-        }
-    }
-
-    fn fits(&self, cur: &[u8]) -> bool {
-        cur.len() >= self.min && cur.len() <= self.max
-    }
-
-    /// getorf's scan of one strand `s` (for a circular sequence, three copies
-    /// of it, `len` being one copy's length): `emit(start, end, orf)` for
-    /// each ORF, with 0-based positions in `s`, `end` inclusive (and -1 for
-    /// an empty ORF at the start).
-    fn scan(&self, s: &[u8], len: usize, emit: &mut impl FnMut(i64, i64, &[u8])) {
-        let seqlen = s.len();
-        let open = !(self.circular || self.start);
-        let mut orf = [open; 3];
-        let mut last = [false; 3];
-        let mut got_stop = [false; 3];
-        let mut start: [usize; 3] = [0, 1, 2];
-        let mut cur: [Vec<u8>; 3] = Default::default();
-        for pos in 0..seqlen.saturating_sub(2) {
-            let (kind, aa) = self.codons.kind(&s[pos..pos + 3]);
-            let f = pos % 3;
-            if last[f] {
-                continue;
-            }
-            // the frame's last whole codon
-            let at_end = pos + 5 >= seqlen;
-            if !self.start {
-                if kind == Kind::Stop {
-                    got_stop[f] = true;
-                }
-                if kind == Kind::Stop || at_end {
-                    if kind != Kind::Stop {
-                        self.grow(&mut cur[f], s, pos, aa);
-                    }
-                    if orf[f] {
-                        if self.fits(&cur[f]) {
-                            let end = if kind == Kind::Stop {
-                                pos as i64 - 1
-                            } else {
-                                pos as i64 + 2
-                            };
-                            emit(start[f] as i64, end, &cur[f]);
-                        }
-                        cur[f].clear();
-                    }
-                    if self.circular && pos >= len {
-                        orf[f] = false;
-                        last[f] = true;
-                        if last.iter().all(|&l| l) {
-                            break;
-                        }
-                    } else {
-                        orf[f] = true;
-                        start[f] = pos + 3;
-                    }
-                } else if orf[f] {
-                    self.grow(&mut cur[f], s, pos, aa);
-                }
-            } else if kind == Kind::Start && !orf[f] {
-                if pos < len {
-                    cur[f].clear();
-                    orf[f] = true;
-                    start[f] = pos;
-                    self.grow(&mut cur[f], s, pos, if self.met { b'M' } else { aa });
-                }
-            } else if kind == Kind::Stop {
-                if orf[f] {
-                    orf[f] = false;
-                    if self.fits(&cur[f]) {
-                        emit(start[f] as i64, pos as i64 - 1, &cur[f]);
-                    }
-                }
-                if self.circular && pos >= len {
-                    last[f] = true;
-                    if last.iter().all(|&l| l) {
-                        break;
-                    }
-                }
-                cur[f].clear();
-            } else if at_end {
-                if orf[f] {
-                    orf[f] = false;
-                    self.grow(&mut cur[f], s, pos, aa);
-                    if self.fits(&cur[f]) {
-                        emit(start[f] as i64, pos as i64 + 2, &cur[f]);
-                    }
-                }
-                if self.circular && pos >= len {
-                    last[f] = true;
-                    if last.iter().all(|&l| l) {
-                        break;
-                    }
-                }
-                cur[f].clear();
-            } else if orf[f] {
-                self.grow(&mut cur[f], s, pos, aa);
-            }
-        }
-        // A frame of a circular sequence with no stop codon is reported as
-        // getorf reports it: the frame from its first base to the end of
-        // the three copies, translated with any dangling bases (two give
-        // the amino acid they fix, if any, else X; one gives X). Unlike
-        // getorf, frame 3 is kept by the same length test as the others
-        // (getorf has >= for <= there), and -n gives its nucleotides
-        // (getorf writes the protein).
-        if self.circular && !self.start {
-            for f in 0..3 {
-                if got_stop[f] || seqlen <= f {
-                    continue;
-                }
-                let all = if self.nuc {
-                    s[f..].to_vec()
-                } else {
-                    let mut p = Vec::with_capacity((seqlen - f).div_ceil(3));
-                    self.codons.code.translate(&s[f..], &mut p);
-                    match (seqlen - f) % 3 {
-                        2 => p.push(self.codons.code.aa(&[s[seqlen - 2], s[seqlen - 1], b'N'])),
-                        1 => p.push(b'X'),
-                        _ => {}
-                    }
-                    p
-                };
-                if self.fits(&all) {
-                    emit(f as i64, seqlen as i64 - 1, &all);
-                }
-            }
-        }
-    }
-}
-
-/// An ORF as reported: getorf's 1-based positions (START > END on the
-/// reverse strand; past the length for one across a circular origin).
-struct Hit {
-    s: i64,
-    e: i64,
-    reverse: bool,
-    crosses: bool,
-}
-
-/// getorf's positions for an ORF found at `start..=end` of a strand.
-fn place(start: i64, end: i64, len: i64, reverse: bool) -> Hit {
-    let (mut s, mut e) = (start + 1, end + 1);
-    while s > len {
-        s -= len;
-        e -= len;
-    }
-    if reverse {
-        s = len - s + 1;
-        e = len - e + 1;
-        while e > len {
-            s -= len;
-            e -= len;
-        }
-        while e < 0 || s < 0 {
-            s += len;
-            e += len;
-        }
-    }
-    Hit {
-        s,
-        e,
-        reverse,
-        crosses: s > len || e > len,
-    }
-}
-
 /// Finds the ORFs of one record and writes them to `t`.
-#[allow(clippy::too_many_arguments)]
 fn record(
-    find: &Find,
-    forward_only: bool,
+    find: &Finder,
     bed: bool,
     width: usize,
     head: &[u8],
@@ -338,19 +84,17 @@ fn record(
 ) {
     let id = id_of(head);
     let desc = desc_of(head);
-    let len = bases.len();
+    let len = bases.len() as i64;
     let mut n = 0u64;
-    let mut emit = |reverse: bool, start: i64, end: i64, orf: &[u8]| {
+    find.scan_record(bases, strand, &mut |reverse, start, end, orf| {
         n += 1;
-        let h = place(start, end, len as i64, reverse);
+        let h = place(start, end, len, reverse);
         if bed {
-            let (a, b) = if reverse { (h.e, h.s) } else { (h.s, h.e) };
+            let (a, b) = span(&h, len);
             t.extend_from_slice(id);
             let _ = writeln!(
                 t,
-                "\t{}\t{}\t{}_{n}\t0\t{}",
-                a - 1,
-                b,
+                "\t{a}\t{b}\t{}_{n}\t0\t{}",
                 String::from_utf8_lossy(id),
                 if reverse { '-' } else { '+' }
             );
@@ -362,7 +106,7 @@ fn record(
         if h.reverse {
             t.extend_from_slice(b" (REVERSE SENSE)");
         }
-        if h.crosses {
+        if h.s > len || h.e > len {
             t.extend_from_slice(b" (ORF crosses the breakpoint)");
         }
         if let Some(d) = desc {
@@ -381,17 +125,7 @@ fn record(
                 t.push(b'\n');
             }
         }
-    };
-    let copies = if find.circular { 3 } else { 1 };
-    strand.clear();
-    for _ in 0..copies {
-        strand.extend_from_slice(bases);
-    }
-    find.scan(strand, len, &mut |s, e, orf| emit(false, s, e, orf));
-    if !forward_only {
-        seq::revcomp(strand);
-        find.scan(strand, len, &mut |s, e, orf| emit(true, s, e, orf));
-    }
+    });
 }
 
 /// A batch of records for a worker: headers and bases.
@@ -402,14 +136,7 @@ struct Batch {
 }
 
 pub fn orfs(ctx: &Ctx, a: &OrfsArgs) -> Result<()> {
-    if a.table != 0 && !TABLES.iter().any(|t| t.0 == a.table) {
-        let ids: Vec<String> = TABLES.iter().map(|t| t.0.to_string()).collect();
-        bail!(
-            "unknown genetic code {}; available: 0, {}",
-            a.table,
-            ids.join(", ")
-        );
-    }
+    check_table(a.table)?;
     if a.min_len > a.max_len {
         bail!(
             "--min-len {} is more than --max-len {}",
@@ -417,18 +144,17 @@ pub fn orfs(ctx: &Ctx, a: &OrfsArgs) -> Result<()> {
             a.max_len
         );
     }
-    let codons = Codons::new(a.table)?;
-    let unit = if a.nucleotide { 1 } else { 3 };
     // BED reports the ORFs that the protein output would (getorf's sizes)
-    let find = Find {
-        codons: &codons,
+    let find = Finder::new(Options {
         start: a.start,
-        nuc: a.nucleotide,
-        min: a.min_len / unit,
-        max: a.max_len / unit,
-        met: !a.no_met,
+        nucleotide: a.nucleotide,
+        min_len: a.min_len,
+        max_len: a.max_len,
+        table: a.table,
+        methionine: !a.no_met,
         circular: a.circular,
-    };
+        forward_only: a.forward,
+    })?;
     let width = a.width;
     let mut out = ctx.out()?;
     // records go to the workers in batches of about this many bases
@@ -453,7 +179,7 @@ pub fn orfs(ctx: &Ctx, a: &OrfsArgs) -> Result<()> {
             |strand: &mut Vec<u8>, b: Batch| {
                 let mut t = Vec::new();
                 for (h, s) in b.heads.iter().zip(&b.bases) {
-                    record(&find, a.forward, a.bed, width, h, s, strand, &mut t);
+                    record(&find, a.bed, width, h, s, strand, &mut t);
                 }
                 t
             },
@@ -477,22 +203,19 @@ mod tests {
         circular: bool,
         forward_only: bool,
     ) -> String {
-        let codons = Codons::new(0).unwrap();
-        let unit = if nuc { 1 } else { 3 };
-        let find = Find {
-            codons: &codons,
+        let find = Finder::new(Options {
             start,
-            nuc,
-            min: min / unit,
-            max: 1_000_000 / unit,
-            met: true,
+            nucleotide: nuc,
+            min_len: min,
             circular,
-        };
+            forward_only,
+            ..Options::default()
+        })
+        .unwrap();
         let (mut strand, mut t) = (Vec::new(), Vec::new());
         for (name, bases) in recs {
             record(
                 &find,
-                forward_only,
                 false,
                 60,
                 name.as_bytes(),

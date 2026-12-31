@@ -200,6 +200,82 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 //!
+//! # Features, ORFs and coding segments
+//!
+//! [`features`] gives the CDS (or other features) of a GenBank/EMBL file, or
+//! of a genome with a GFF3/GTF annotation, spliced, as `mmft features` does:
+//! each a [`features::Feature`] with its name, pieces, bases and protein.
+//! Here, a hexamer table trained in-process on a genome's annotated coding
+//! sequences, as `mmft features -G genome.fa annotation.gff3 | mmft
+//! hextable` makes it:
+//!
+//! ```no_run
+//! use mmft::features::{self, Options};
+//! use mmft::hexamer::{Counts, Table};
+//!
+//! let opts = Options { genome: Some("genome.fa.gz".into()), ..Default::default() };
+//! let cds = features::read("annotation.gff3.gz", &opts)?;
+//! let mut counts = Counts::in_frame();
+//! for f in &cds.features {
+//!     counts.add(f.in_frame());
+//! }
+//! // stop codons of the standard code (NCBI 1) score -100, as hextable's
+//! let (table, _stats) = Table::composition(&counts, Some(1))?;
+//! println!("{} CDS, {} skipped", cds.features.len(), cds.skipped.len());
+//! std::fs::write("species.hex", table.text())?;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
+//! [`orfs`] finds open reading frames as EMBOSS getorf does (`mmft orfs`),
+//! and [`hexamer`] finds likely coding segments with a hexamer table (`mmft
+//! hextable` and `mmft hexamer`, a port of Durbin's hexamer). Both take one
+//! sequence at a time, give 0-based, half-open coordinates on the forward
+//! strand, and can be shared by threads. Here, the ATG-to-stop ORFs of at
+//! least 3 codons on the forward strand of a circular sequence, in the
+//! bacterial and plastid code (NCBI 11, with its alternative starts):
+//!
+//! ```
+//! use mmft::orfs::{Finder, Options};
+//!
+//! let fa = b">plasmid\nGGGTAACCCATGAAA\n".to_vec();
+//! let mut r = mmft::Reader::new(std::io::Cursor::new(fa));
+//! let opts = Options {
+//!     start: true,
+//!     min_len: 9,
+//!     table: 11,
+//!     circular: true,
+//!     forward_only: true,
+//!     ..Options::default()
+//! };
+//! let finder = Finder::new(opts)?;
+//! let mut found = Vec::new();
+//! while let Some(rec) = r.next()? {
+//!     for orf in finder.find(&rec.bases()) {
+//!         found.push((orf.start, orf.end, orf.reverse, orf.seq.into_owned()));
+//!     }
+//! }
+//! // ATG AAA GGG across the origin: the end is past the length (15)
+//! assert_eq!(found, [(9, 18, false, b"MKG".to_vec())]);
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
+//! And the segments over 20 bits of a genome, with a table that `mmft
+//! hextable` trained on the species' coding sequences:
+//!
+//! ```no_run
+//! use mmft::hexamer::{Options, Scanner, Table};
+//!
+//! let scanner = Scanner::new(Table::read("worm.hex")?, Options::default())?;
+//! let mut r = mmft::open("genome.fa.gz")?;
+//! while let Some(rec) = r.next()? {
+//!     for s in scanner.segments(&rec.bases()) {
+//!         let strand = if s.reverse { '-' } else { '+' };
+//!         println!("{}\t{}\t{}\t{strand}\t{:.1}", String::from_utf8_lossy(rec.id()), s.start, s.end, s.bits);
+//!     }
+//! }
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
 //! # Sequence kernels
 //!
 //! [`seq`] has the SIMD kernels the commands use: reverse complement
@@ -239,7 +315,10 @@
 #[doc(hidden)]
 pub mod cmd;
 pub mod dust;
+pub mod features;
+pub mod hexamer;
 pub mod io;
+pub mod orfs;
 #[doc(hidden)]
 pub mod par;
 pub mod qual;

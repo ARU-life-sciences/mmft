@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+- `features`, `orfs`, `hextable` and `hexamer` are in the library too, as
+  the modules `mmft::features`, `mmft::orfs` and `mmft::hexamer`, documented
+  with tested examples.
+  - `features::read` gives the CDS (or other types, `Options::types`) of a
+    GenBank/EMBL file, or of a genome with a GFF3/GTF annotation
+    (`Options::genome`), as `mmft features` finds them: each a
+    `features::Feature` with its name, type, sequence ID, gene name,
+    product, pieces (0-based, half-open), location, spliced bases, frame,
+    genetic code and `/translation`, and `protein()`, `translate()` and
+    `in_frame()`. Features it leaves out come back as `features::Skipped`,
+    with the reason. `features::each` hands them out one at a time.
+  - `orfs::Finder` finds a sequence's ORFs as `mmft orfs` does
+    (`orfs::Options` holds getorf's switches) and returns each as an
+    `orfs::Orf`: 0-based, half-open on the forward strand, with its protein
+    or nucleotides.
+  - `hexamer::Counts` counts training hexamers, `hexamer::Table` makes a
+    table from them (`composition`, `ratio`) or reads one (`read`, `parse`),
+    and `hexamer::Scanner` returns a sequence's segments as
+    `hexamer::Segment`s (0-based, half-open, with strand, frame and bits;
+    `Options::best` is `--best`).
+
+  The commands are built on these modules, and their output is unchanged.
+  `orfs`, `hextable` and `hexamer` are byte-identical to 0.10.0 on a 100 Mb
+  *C. elegans* assembly and 20,000 random sequences, for 65 combinations of
+  options. `features` is byte-identical, warnings included, on 1,052
+  plastid GenBank entries and *C. elegans* (WBcel235) with NCBI's GFF3 and
+  GTF, in 51 runs over options and genome access (one pass, `.fai`, BGZF
+  with `.gzi`), and the library gives the command's output in 14 of those
+  settings. `translate::Code` is `Clone` and `Debug`.
+- `orfs -c -b` gave a start of -1 for a reverse-strand ORF whose last base
+  is the sequence's last, reached across the origin (getorf's header gives
+  END 0 for it, as `mmft orfs` still does): 0.4-1.3% of the ORFs of short
+  random circular sequences. It is now a span past the length, like the
+  other ORFs across the origin (`11 20` instead of `-1 8` on a 12 bp
+  sequence).
+
 ## 0.10.0 (Muriella)
 
 - New commands `hextable` and `hexamer`, a port of Richard Durbin's hexamer

@@ -1,12 +1,13 @@
 //! features: sequences (or proteins) of GenBank/EMBL features, or of GFF3
-//! features cut from a genome.
+//! features cut from a genome; [`crate::features`] finds them, this writes
+//! them and the warnings.
 
 use super::gff;
 use super::Wrap;
 use super::{Ctx, Files};
-use crate::io::flat::{self, Feature};
+use crate::features::{self, Got, Sel};
+use crate::io::flat;
 use crate::io::input;
-use crate::seq;
 use crate::translate::Code;
 use anyhow::Result;
 use clap::Args;
@@ -87,28 +88,8 @@ pub struct FeaturesArgs {
     pub wrap: Wrap,
 }
 
-fn name_of(f: &Feature) -> String {
-    ["gene", "locus_tag", "product", "label"]
-        .iter()
-        .find_map(|k| f.qual(k).filter(|v| !v.is_empty()))
-        .unwrap_or(&f.kind)
-        .chars()
-        .map(|c| if c.is_whitespace() { '_' } else { c })
-        .collect()
-}
-
 pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
-    let all = a.types.iter().any(|t| t.eq_ignore_ascii_case("all"));
-    let types: Vec<String> = a.types.iter().map(|t| t.to_ascii_lowercase()).collect();
-    let genes: Vec<String> = a.gene.iter().map(|g| g.to_ascii_lowercase()).collect();
-    let keep = |f: &Feature| {
-        (all || types.contains(&f.kind.to_ascii_lowercase()))
-            && (genes.is_empty()
-                || ["gene", "locus_tag"].iter().any(|k| {
-                    f.qual(k)
-                        .is_some_and(|v| genes.contains(&v.to_ascii_lowercase()))
-                }))
-    };
+    let sel = Sel::new(&a.types, &a.gene);
     let width = a.wrap.width.unwrap_or(60);
     let mut out = ctx.out()?;
     if a.list {
@@ -116,12 +97,8 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
     }
     let mut codes: HashMap<u8, Code> = HashMap::new();
     let (mut skipped, mut written) = (0u64, 0u64);
-    let mut dna = Vec::new();
-    let mut prot = Vec::new();
     let opts = gff::Opts {
-        all,
-        types: &types,
-        genes: &genes,
+        sel: &sel,
         protein: a.protein || a.translate,
         table: a.table,
         list: a.list,
@@ -133,7 +110,7 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
         // enough of the start to tell GFF3/GTF from GenBank/EMBL
         let mut head = Vec::new();
         src.by_ref().take(1 << 16).read_to_end(&mut head)?;
-        let is_gff = gff::sniff(&head);
+        let is_gff = features::sniff(&head);
         let src = Cursor::new(head).chain(src);
         if is_gff {
             let (w, s) = gff::run(ctx, &opts, label, src, &mut out, &mut codes)?;
@@ -142,103 +119,55 @@ pub fn features(ctx: &Ctx, a: &FeaturesArgs) -> Result<()> {
             return Ok(());
         }
         flat::entries(BufReader::with_capacity(1 << 20, src), |e| {
-            let acc = String::from_utf8_lossy(&e.id).into_owned();
-            let mut seen: HashMap<String, usize> = HashMap::new();
-            for f in e.features.iter().filter(|f| keep(f)) {
-                let spans = match flat::location(&f.location) {
-                    Ok(s) => s,
-                    Err(err) => {
-                        mmio::log::warn!("{label}: {acc}: skipped {}: {err:#}", f.kind);
+            features::entry_features(&e, &sel, !a.list, &mut |got| {
+                let f = match got {
+                    Got::Skipped(s) => {
+                        mmio::log::warn!(
+                            "{label}: {}: skipped {}: {}",
+                            s.seq_id,
+                            s.feature,
+                            s.reason
+                        );
                         skipped += 1;
-                        continue;
+                        return Ok(());
                     }
+                    Got::Feature(f) => f,
                 };
-                let len = e.seq.len() as u64;
-                if !a.list && spans.iter().any(|s| s.end > len) {
-                    let why = if e.seq.is_empty() {
-                        "the entry has no sequence".to_string()
-                    } else {
-                        format!("it runs past the end ({len} bases)")
-                    };
-                    mmio::log::warn!("{label}: {acc}: skipped {} {}: {why}", f.kind, f.location);
-                    skipped += 1;
-                    continue;
-                }
-                let name = name_of(f);
-                let k = seen.entry(name.clone()).or_insert(0);
-                *k += 1;
-                let mut id = format!("{acc}_{name}");
-                if *k > 1 {
-                    id.push_str(&format!("_{k}"));
-                }
-                let product = f.qual("product").unwrap_or("");
+                written += 1;
                 if a.list {
-                    let start = spans.iter().map(|s| s.start).min().map_or(0, |s| s + 1);
-                    let end = spans.iter().map(|s| s.end).max().unwrap_or(0);
-                    let strand = match (
-                        spans.iter().all(|s| !s.minus),
-                        spans.iter().all(|s| s.minus),
-                    ) {
-                        _ if spans.is_empty() => ".",
-                        (true, _) => "+",
-                        (_, true) => "-",
-                        _ => ".",
-                    };
-                    let bases: u64 = spans.iter().map(|s| s.end - s.start).sum();
+                    let start = f.spans.iter().map(|s| s.start).min().map_or(0, |s| s + 1);
+                    let end = f.spans.iter().map(|s| s.end).max().unwrap_or(0);
+                    let bases: u64 = f.spans.iter().map(|s| s.end - s.start).sum();
                     use std::io::Write;
                     writeln!(
                         out,
-                        "{id}\t{name}\t{}\t{start}\t{end}\t{strand}\t{bases}\t{}\t{product}",
-                        f.kind, f.location
+                        "{}\t{}\t{}\t{start}\t{end}\t{}\t{bases}\t{}\t{}",
+                        f.id,
+                        f.name,
+                        f.kind,
+                        f.strand(),
+                        f.location,
+                        f.product
                     )?;
-                    written += 1;
-                    continue;
+                    return Ok(());
                 }
-                dna.clear();
-                for s in &spans {
-                    let at = dna.len();
-                    dna.extend_from_slice(&e.seq[s.start as usize..s.end as usize]);
-                    if s.minus {
-                        seq::revcomp(&mut dna[at..]);
+                let head = format!("{} {}", f.id, f.description);
+                match &f.translation {
+                    Some(t) if a.protein => out.fasta(head.as_bytes(), t.as_bytes(), width)?,
+                    _ if a.protein || a.translate => {
+                        let table = a.table.unwrap_or(f.table);
+                        let code = match codes.entry(table) {
+                            std::collections::hash_map::Entry::Occupied(c) => c.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(v) => {
+                                v.insert(Code::new(table)?)
+                            }
+                        };
+                        out.fasta(head.as_bytes(), &f.translate(code), width)?;
                     }
+                    _ => out.fasta(head.as_bytes(), &f.bases, width)?,
                 }
-                let mut head = format!("{id} {} {}", f.kind, f.location);
-                if !product.is_empty() {
-                    head.push(' ');
-                    head.push_str(product);
-                }
-                let given = f.qual("translation").filter(|t| a.protein && !t.is_empty());
-                if let Some(t) = given {
-                    out.fasta(head.as_bytes(), t.as_bytes(), width)?;
-                } else if a.protein || a.translate {
-                    let table = match a.table {
-                        Some(t) => t,
-                        None => f
-                            .qual("transl_table")
-                            .and_then(|t| t.trim().parse().ok())
-                            .unwrap_or(1),
-                    };
-                    let code = match codes.entry(table) {
-                        std::collections::hash_map::Entry::Occupied(c) => c.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(v) => v.insert(Code::new(table)?),
-                    };
-                    let skip = f
-                        .qual("codon_start")
-                        .and_then(|c| c.trim().parse::<usize>().ok())
-                        .map_or(0, |c| c.clamp(1, 3) - 1)
-                        .min(dna.len());
-                    prot.clear();
-                    code.translate(&dna[skip..], &mut prot);
-                    if prot.last() == Some(&b'*') {
-                        prot.pop();
-                    }
-                    out.fasta(head.as_bytes(), &prot, width)?;
-                } else {
-                    out.fasta(head.as_bytes(), &dna, width)?;
-                }
-                written += 1;
-            }
-            Ok(())
+                Ok(())
+            })
         })
     })?;
     out.finish()?;

@@ -14,7 +14,12 @@ index; `OpenOptions` opens files with a progress hook, which is passed each
 file's new bytes as they are read (compressed bytes for gzip and BGZF), for a
 progress bar; `Out` writes FASTA, FASTQ or BGZF (BGZF with mm-io's parallel writer,
 `mmio::bgzf`); `seq`, `translate` and `Dust` hold
-the sequence kernels. Malformed input is a `ParseError` (what and where)
+the sequence kernels; `features::read` gives the CDS (or other features) of a
+GenBank/EMBL file, or of a genome with a GFF3/GTF annotation, spliced, as
+`mmft features` does; `orfs::Finder` finds open reading frames as `mmft orfs`
+(EMBOSS getorf) does, and `hexamer::Table` and `hexamer::Scanner` make
+hexamer tables and find likely coding segments as `mmft hextable` and
+`mmft hexamer` do. Malformed input is a `ParseError` (what and where)
 inside the `anyhow::Error`. Paths can be given as strings, `&Path` or
 `PathBuf`, with `-` for stdin; every `threads` argument takes 0 for the default.
 The library needs none of the command's dependencies (add
@@ -45,6 +50,46 @@ composition), 8 threads where parallel:
 | E. coli reads, plain gzip | 1.24 s | 0.42 s | 0.32 s | 0.36 s |
 | FASTA, 600 Mb genome | 1.15 s | 0.88 s | | 0.03 s |
 | FASTA, Swiss-Prot | 0.36 s | 0.34 s | | 0.04 s |
+
+ORFs and coding segments take one sequence at a time and give 0-based,
+half-open coordinates on the forward strand; a `Finder` or `Scanner` can be
+shared by threads. Here, ATG-to-stop ORFs of at least 100 codons in the
+bacterial and plastid code, and segments over 20 bits with a table from
+`mmft hextable`:
+
+```rust
+use mmft::hexamer::{self, Scanner, Table};
+use mmft::orfs::{self, Finder};
+
+let finder = Finder::new(orfs::Options { start: true, min_len: 300, table: 11, ..Default::default() })?;
+let scanner = Scanner::new(Table::read("species.hex")?, hexamer::Options::default())?;
+let mut r = mmft::open("plastid.fa")?;
+while let Some(rec) = r.next()? {
+    let bases = rec.bases();
+    for orf in finder.find(&bases) {
+        println!("orf\t{}\t{}\t{}", orf.start, orf.end, String::from_utf8_lossy(&orf.seq));
+    }
+    for s in scanner.segments(&bases) {
+        println!("segment\t{}\t{}\t{}\t{:.1}", s.start, s.end, if s.reverse { '-' } else { '+' }, s.bits);
+    }
+}
+```
+
+Features come a file at a time. Here, each CDS of a GenBank file with its
+protein (the `/translation` qualifier, else the bases translated in the
+feature's `/transl_table`); for GFF3 or GTF, set `genome` as well:
+
+```rust
+use mmft::features::{self, Options};
+
+let found = features::read("plastid.gb", &Options::default())?;
+for f in &found.features {
+    println!("{}\t{}\t{}", f.id, f.location, String::from_utf8_lossy(&f.protein()?));
+}
+for s in &found.skipped {
+    eprintln!("skipped {s}");
+}
+```
 
 The crate documentation (`cargo doc --open --no-default-features`) has an
 example for each.

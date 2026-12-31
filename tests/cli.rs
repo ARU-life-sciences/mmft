@@ -551,6 +551,36 @@ fn genbank_input_and_features() {
         list.contains("TEST1.2_orfB\torfB\tCDS\t7\t12\t-\t6\tcomplement(7..12)\t\n"),
         "{list}"
     );
+    // the library gives what the command writes
+    for types in [&["CDS"][..], &["all"]] {
+        let opts = mmft::features::Options {
+            types: types.iter().map(|t| t.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut args = vec!["features", "-w", "0", "-t", types[0], p(&f)];
+        assert_eq!(lib_fasta(p(&f), &opts, false), ok(&args), "{types:?}");
+        args.insert(1, "-p");
+        assert_eq!(lib_fasta(p(&f), &opts, true), ok(&args), "{types:?} -p");
+    }
+}
+
+/// `mmft::features::read` written as `mmft features -w 0` (`-p` if
+/// `protein`) writes it.
+fn lib_fasta(path: &str, opts: &mmft::features::Options, protein: bool) -> String {
+    let found = mmft::features::read(path, opts).unwrap();
+    let mut s = String::new();
+    for f in &found.features {
+        let seq = if protein {
+            f.protein().unwrap()
+        } else {
+            f.bases.clone()
+        };
+        s.push_str(&format!(">{} {}\n", f.id, f.description));
+        if !seq.is_empty() {
+            s.push_str(&format!("{}\n", String::from_utf8(seq).unwrap()));
+        }
+    }
+    s
 }
 
 #[test]
@@ -1212,6 +1242,23 @@ chrX\tt\tCDS\t1\t3\t.\t+\t0\tID=lost
     let inline = d.join("b.gff3");
     fs::write(&inline, format!("{ann}##FASTA\n{fa}")).unwrap();
     assert_eq!(ok(&["features", "-w", "0", p(&inline)]), cds);
+    // the library gives what the command writes
+    for types in ["CDS", "exon", "gene", "all"] {
+        let opts = mmft::features::Options {
+            types: vec![types.into()],
+            genome: Some(genome.clone()),
+            ..Default::default()
+        };
+        let args = ["features", "-w", "0", "-t", types, "-G", g, a];
+        assert_eq!(lib_fasta(a, &opts, false), ok(&args), "{types}");
+    }
+    let opts = mmft::features::Options::default();
+    assert_eq!(lib_fasta(p(&inline), &opts, false), cds);
+    let found = mmft::features::read(p(&inline), &opts).unwrap();
+    assert_eq!(
+        found.skipped[0].to_string(),
+        "chrX: lost: not in the genome"
+    );
     // no genome: a clear error
     let (_, err, success) = run(&["features", a]);
     assert!(!success && err.contains("-G"), "{err}");
@@ -1622,6 +1669,18 @@ fn orfs_as_getorf() {
     assert_eq!(out.lines().count(), 8);
     let (out, _, _) = run(&["--quiet", "orfs", "-b", "-m", "6", f]);
     assert!(out.contains("a\t2\t41\ta_6\t0\t-\n"), "{out}");
+    // circular: getorf's header gives END 0 for this reverse-strand ORF
+    // (base 12, then 1-8); in BED it crosses the origin (0.10.0 wrote -1 8)
+    let c = d.join("c.fa");
+    fs::write(&c, ">s27\nCCGGGTCGTTAC\n").unwrap();
+    let c = c.to_str().unwrap();
+    let (out, _, _) = run(&["--quiet", "orfs", "-c", "-m", "0", c]);
+    assert!(
+        out.contains(">s27_4 [8 - 0] (REVERSE SENSE)\nRPG\n"),
+        "{out}"
+    );
+    let (out, _, _) = run(&["--quiet", "orfs", "-c", "-b", "-m", "0", c]);
+    assert!(out.contains("s27\t11\t20\ts27_4\t0\t-\n"), "{out}");
     // errors
     for (args, msg) in [
         (&["orfs", "-T", "7", f][..], "unknown genetic code 7"),
