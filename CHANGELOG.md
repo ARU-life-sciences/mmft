@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.1 (Verdoornianthus)
 
 - `features`, `orfs`, `hextable` and `hexamer` are in the library too, as
   the modules `mmft::features`, `mmft::orfs` and `mmft::hexamer`, documented
